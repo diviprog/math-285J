@@ -1,0 +1,567 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, fit, backgrounds}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{microtype}
+
+\title{
+  \large MATH 285J Project Proposal \\[6pt]
+  \LARGE Deep Reinforcement Learning for \\
+  Transaction-Cost-Aware Options Portfolio Hedging
+}
+\author{
+  Devansh Mishra \\
+  \small Department of Mathematics, University of California, Los Angeles \\
+  \small Email: \texttt{devanshm02@ucla.edu}
+}
+\date{May 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Classical options hedging under Black-Scholes assumes continuous rebalancing, frictionless markets, and constant volatility. These are assumptions that break down systematically in practice.  We propose a deep reinforcement learning framework for \emph{discrete, transaction-cost-aware hedging of an options portfolio} comprising multiple strikes and expiries on a single underlying.  Rather than deriving a hedging rule from a parametric model, we train a Soft Actor-Critic (SAC) agent with a recurrent state encoder to learn a rebalancing policy directly from market interactions.  The agent operates in a Heston-simulated environment calibrated to historical SPY implied volatility surfaces, and is evaluated on held-out OptionMetrics data against Black-Scholes delta and delta-gamma baselines.  The primary contribution is a rigorous end-to-end RL formulation for the portfolio hedging problem, extending the Deep Hedging literature to multi-position books with continuous, cost-penalized actions.
+\end{abstract}
+
+% -------------------------------------------------------------------
+\section{Background and Motivation}
+% -------------------------------------------------------------------
+
+Options hedging is a central problem in quantitative finance.  A dealer or
+portfolio manager holding a book of options is exposed to complex,
+path-dependent risks that evolve continuously with the underlying price,
+implied volatility, and the passage of time.  The canonical solution is
+Black-Scholes delta hedging \citep{black1973pricing}: continuously adjust a
+position in the underlying to maintain zero first-order price sensitivity
+($\Delta$) in the portfolio.  Under the idealized assumptions of the
+Black-Scholes-Merton model -- continuous trading, no transaction costs, and
+geometric Brownian motion dynamics -- a perfectly delta-hedged portfolio is
+instantaneously risk-free.
+
+In practice, this framework fails along three axes.  \textbf{First},
+continuous rebalancing is infeasible: traders operate in discrete time and
+the frequency of rebalancing is itself a decision variable.  Discrete hedging
+introduces a residual error of order $O(\sqrt{\Delta t})$ per rebalancing
+interval \citep{bertsimas2000hedging}, and the optimal rebalancing frequency
+under transaction costs is not analytically tractable in general.
+\textbf{Second}, every rebalancing trade incurs costs -- bid-ask spreads and
+market impact -- creating a direct tension between hedging precision and
+execution cost.  \textbf{Third}, the constant-volatility log-normal dynamics
+of Black-Scholes are empirically rejected: equity markets exhibit volatility
+clustering, skewness, and heavy tails that systematically distort the hedged
+portfolio's risk profile.
+
+These problems compound when managing a \emph{portfolio} of options rather
+than a single position.  Multiple strikes and expiries create a high-dimensional
+Greek exposure surface ($\Delta_{net}$, $\Gamma_{net}$, $\mathcal{V}_{net}$,
+$\Theta_{net}$) that evolves non-linearly as the underlying moves and options
+approach expiry.  The portfolio-level optimal hedging policy -- one that
+accounts for joint Greek dynamics, discrete rebalancing, and transaction
+costs simultaneously -- has no known closed-form solution.
+
+Reinforcement learning offers a natural framework for this problem.  Rather
+than specifying a parametric model and deriving a hedging rule analytically,
+an RL agent learns a policy directly from interaction with a market environment.
+The agent observes the current state of its options book, decides how much to
+trade, and receives a reward signal that penalizes hedging error and
+transaction costs.  Over many episodes, the agent discovers rebalancing
+strategies that implicitly account for discretization, friction, and
+non-Gaussian dynamics -- without committing to any parametric model of
+underlying price behavior.
+
+This project proposes to develop and rigorously evaluate a deep RL agent for
+discrete, cost-aware hedging of an options portfolio.  The agent is trained on
+Heston-simulated paths calibrated to real implied volatility surfaces and
+evaluated on held-out OptionMetrics data against classical baselines.
+
+% -------------------------------------------------------------------
+\section{Related Work}
+% -------------------------------------------------------------------
+
+\subsection{Classical Options Hedging Under Transaction Costs}
+
+The Black-Scholes delta hedge provides an analytically tractable benchmark
+but ignores the cost of rebalancing.  Leland (1985) introduced a modified
+volatility correction to account for proportional transaction costs, obtaining
+a closed-form adjustment to the hedge ratio.  Hodges and Neuberger (1989)
+posed the problem as a stochastic control problem and derived an ``indifference
+price'' framework, but the resulting optimal policy has no closed form and
+requires numerical solution via dynamic programming.  Whalley and Wilmott
+(1997) obtained asymptotic results for optimal hedging bandwidth under
+small transaction costs.  These analyses are restricted to single-option
+positions and specific parametric dynamics; the portfolio case with stochastic
+volatility remains analytically intractable.
+
+\subsection{Deep Hedging}
+
+The most directly relevant prior work is \citet{buehler2019deep}, who propose
+\emph{Deep Hedging}: a framework in which a recurrent neural network policy is
+trained to minimize a convex risk measure (CVaR or variance) of terminal
+hedging P\&L over simulated price paths.  Their approach treats hedging as a
+supervised learning problem over path distributions, with the training signal
+derived from a portfolio of synthetic instruments.  Deep Hedging demonstrates
+substantial improvements over delta hedging under transaction costs on equity
+options, establishing that learned policies can outperform analytic baselines
+in realistic settings.
+
+Several follow-on works extend this framework.  \citet{cao2021deep} incorporate
+richer market impact models and path-dependent options.  \citet{carbonneau2021deep}
+apply recurrent hedging networks to variable annuity books.  \citet{kolm2019dynamic}
+demonstrate RL-based hedging under realistic market frictions.
+
+Our work departs from Deep Hedging in three ways.  \emph{First}, we adopt a
+pure RL formulation with an explicit Markov Decision Process and incremental
+reward signals, enabling principled temporal credit assignment across the
+hedging episode -- as opposed to the supervised/risk-minimization objective
+in Buehler et al.  \emph{Second}, our focus is the \emph{portfolio} setting:
+the agent simultaneously manages a book of $M$ options across multiple strikes
+and expiries, requiring it to reason about aggregate Greek exposure rather than
+a single position.  \emph{Third}, we use Soft Actor-Critic (SAC), an
+off-policy, entropy-regularized algorithm well-suited to continuous action
+spaces, in place of gradient-based risk minimization.
+
+\subsection{Reinforcement Learning in Finance}
+
+RL has been applied to a broad range of sequential financial decision problems,
+including optimal execution \citep{nevmyvaka2006reinforcement}, portfolio
+allocation \citep{jiang2017deep}, and market making \citep{spooner2018market}.
+For options specifically, \citet{halperin2017qlbs} propose the QLBS framework,
+which derives an RL-based analogue of Black-Scholes by framing option pricing
+as a Q-learning problem.  \citet{du2020deep} apply actor-critic methods to
+hedging under model uncertainty.
+
+Within this literature, the portfolio hedging setting -- multiple positions,
+continuous cost-penalized actions, recurrent state processing -- remains
+underexplored.  The course notes for MATH 285J identify options markets as
+one of the most significant gaps in existing RL-based financial research, and
+our project targets this gap directly.
+
+\subsection{Stochastic Volatility and the Heston Model}
+
+To construct a realistic simulation environment, we use the Heston (1993)
+model \citep{heston1993closed}, which extends geometric Brownian motion with a
+mean-reverting stochastic variance process:
+\begin{align}
+  dS_t &= \mu S_t\, dt + \sqrt{v_t}\, S_t\, dW_t^S, \\
+  dv_t &= \kappa(\theta - v_t)\, dt + \sigma_v\sqrt{v_t}\, dW_t^v,
+\end{align}
+where $\text{Corr}(dW^S, dW^v) = \rho$, $\kappa$ is the mean-reversion speed,
+$\theta$ the long-run variance, and $\sigma_v$ the volatility of volatility.
+The Heston model admits a semi-analytic pricing formula for vanilla options
+\citep{heston1993closed}, making it tractable for calibration and simulation.
+It captures the implied volatility smile and term structure observed in real
+markets, making it a standard choice for training data-driven hedging systems.
+
+\subsection{Positioning of This Work}
+
+This project contributes a formally specified RL framework for options
+portfolio hedging that combines (i) an explicit MDP formulation with
+incremental reward signals, (ii) multi-position state representations
+capturing aggregate Greek exposure, (iii) SAC with a recurrent encoder for
+sequential market state processing, and (iv) evaluation on real OptionMetrics
+data against classical baselines.  The resulting agent learns cost-aware,
+regime-adaptive rebalancing strategies without assuming any parametric model
+of market dynamics beyond the simulation environment used for training.
+
+% -------------------------------------------------------------------
+\section{Research Objective}
+% -------------------------------------------------------------------
+
+We model options portfolio hedging as a finite-horizon Markov Decision Process
+$\mathcal{M} = (\mathcal{S}, \mathcal{A}, \mathcal{P}, \mathcal{R}, T)$ and
+seek a policy $\pi : \mathcal{S} \to \mathcal{A}$ that minimizes the
+risk-adjusted cost of maintaining a hedged portfolio over its lifetime.
+
+\paragraph{Portfolio setup.}
+At time $t = 0$, the agent holds a fixed portfolio of $M$ short vanilla
+European options (calls and puts) on a single underlying asset (SPY), with
+strikes $\{K_m\}_{m=1}^M$ and expiries $\{T_m\}_{m=1}^M$.  The agent hedges
+exclusively by trading in the underlying (delta hedging).  The portfolio's
+mark-to-market value at time $t$ is
+\[
+  V_t = \sum_{m=1}^{M} \phi_m \cdot O_m(S_t, v_t, T_m - t; \boldsymbol{\psi}),
+\]
+where $\phi_m \in \mathbb{R}$ is the (possibly negative) position size,
+$O_m$ is the Heston model price of option $m$, and $\boldsymbol{\psi}$ are
+the calibrated Heston parameters.
+
+\paragraph{State space $\mathcal{S}$.}
+The state at time $t$ encodes the full portfolio risk profile and market
+context:
+\[
+  s_t = \Bigl(
+    \underbrace{\Delta_{net,t},\; \Gamma_{net,t},\; \mathcal{V}_{net,t}}_{\text{portfolio Greeks}},\;
+    \underbrace{\tau_1, \ldots, \tau_M}_{\text{times to expiry}},\;
+    \underbrace{h_t}_{\text{current hedge}},\;
+    \underbrace{S_t,\; \hat{\sigma}^{(impl)}_t,\; \hat{\sigma}^{(real)}_t}_{\text{market features}}
+  \Bigr) \in \mathbb{R}^{d_s},
+\]
+where $h_t$ is the current number of underlying shares held as a hedge,
+$\hat{\sigma}^{(impl)}_t$ is the at-the-money implied volatility, and
+$\hat{\sigma}^{(real)}_t$ is a rolling estimate of realized volatility.
+
+\paragraph{Action space $\mathcal{A}$.}
+The agent's action is a continuous rebalancing trade in the underlying:
+$a_t \in \mathbb{R}$, representing the number of shares to buy (positive) or
+sell (negative).  The hedge position evolves as $h_{t+1} = h_t + a_t$.
+
+\paragraph{Reward.}
+At each time step, the agent receives an immediate reward reflecting the
+change in the hedged portfolio's value minus the transaction cost incurred:
+\begin{equation}
+  r_t = \underbrace{\bigl(h_t \cdot \Delta S_t\bigr) + \Delta V_t}_{\text{hedged P\&L}}
+        \;-\; \underbrace{c \cdot |a_t| \cdot S_t}_{\text{transaction cost}},
+  \label{eq:reward}
+\end{equation}
+where $c > 0$ is a proportional cost parameter.  The hedged P\&L in
+\eqref{eq:reward} captures both the gain from the hedge position and the
+change in the options book, with positive values indicating effective hedging.
+
+\paragraph{Objective.}
+We seek a policy that minimizes the variance of cumulative episode P\&L,
+i.e.,
+\[
+  \min_\pi\; \mathrm{Var}_\pi\!\left[\sum_{t=0}^{T} r_t\right],
+\]
+subject to an expected-return constraint that prevents the agent from simply
+taking no positions.  In practice this is implemented as an augmented reward
+with a running variance penalty $\lambda \cdot (R_t - \bar{R})^2$, where
+$R_t$ is the cumulative return at step $t$ and $\bar{R}$ is a rolling baseline.
+
+% -------------------------------------------------------------------
+\section{Pipeline Overview}
+% -------------------------------------------------------------------
+
+Figure~\ref{fig:pipeline} summarizes the end-to-end pipeline.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=0.7cm and 1.2cm,
+  box/.style={rectangle, rounded corners=4pt, draw=black, fill=gray!10,
+              text width=3.0cm, align=center, minimum height=1.0cm, font=\small},
+  arrow/.style={-{Stealth[length=5pt]}, thick},
+  label/.style={font=\footnotesize\itshape, text=gray!70}
+]
+  \node[box] (data)   {Step 1\\OptionMetrics\\Data};
+  \node[box, right=of data] (calib) {Step 2\\Heston\\Calibration};
+  \node[box, right=of calib] (env)  {Step 3\\Simulation\\Environment};
+  \node[box, right=of env]  (train) {Step 4\\SAC Agent\\Training};
+  \node[box, right=of train] (eval) {Step 5\\Walk-Forward\\Evaluation};
+
+  \draw[arrow] (data)  -- (calib);
+  \draw[arrow] (calib) -- (env);
+  \draw[arrow] (env)   -- (train);
+  \draw[arrow] (train) -- (eval);
+
+  \node[label, below=0.15cm of data]  {SPY options chains,\\implied vols, prices};
+  \node[label, below=0.15cm of calib] {Monthly\\recalibration};
+  \node[label, below=0.15cm of env]   {Heston paths,\\hedging episodes};
+  \node[label, below=0.15cm of train] {SAC + LSTM,\\replay buffer};
+  \node[label, below=0.15cm of eval]  {vs.\ BS $\Delta$, $\Delta\Gamma$\\baselines};
+\end{tikzpicture}
+\caption{Five-step pipeline: calibrate a Heston environment to real data,
+train a SAC agent on simulated episodes, and evaluate on held-out real options
+data against classical baselines.}
+\label{fig:pipeline}
+\end{figure}
+
+% -------------------------------------------------------------------
+\section{Methodology}
+% -------------------------------------------------------------------
+
+\subsection{Problem Setup and Notation}
+
+Let $S = (S_0, S_1, \ldots, S_T)$ denote the discrete-time price process of
+the underlying (SPY) observed at daily frequency.  Let $v = (v_0, \ldots, v_T)$
+be the latent variance process.  The options portfolio consists of $M$ short
+positions, and without loss of generality we fix the portfolio composition at
+the start of each hedging episode.  An episode spans the interval
+$[0, T_{min}]$ where $T_{min} = \min_m T_m$ is the nearest expiry; upon
+expiry, expired positions are rolled and a new episode begins.
+
+\subsection{Market Environment: Heston Simulation and Calibration}
+
+\paragraph{Calibration.}
+We calibrate the Heston parameter vector
+$\boldsymbol{\psi} = (\kappa, \theta, \sigma_v, \rho, v_0)$ to SPY options
+data from OptionMetrics on a rolling monthly basis.  Calibration minimizes
+the mean squared error between model-implied and market-implied volatilities
+across the at-the-money surface (moneyness $\in [0.9, 1.1]$, expiries
+$\in [7, 90]$ days).  Optimization uses the Nelder-Mead simplex method with
+multiple restarts.
+
+\paragraph{Path simulation.}
+Given $\boldsymbol{\psi}$, we simulate $N_{sim}$ price-variance path pairs
+under the risk-neutral measure using the Broadie-Kaya exact scheme
+\citep{broadie2006exact} with daily time steps.  Option prices along each
+path are computed via the Heston semi-analytic formula.  This yields a corpus
+of simulated hedging episodes on which the RL agent is trained.
+
+\paragraph{Transaction cost model.}
+We model transaction costs as proportional to the dollar value of each trade:
+$c \cdot |a_t| \cdot S_t$ with $c \in \{0, 0.5, 1, 2, 5\}$ basis points.
+We train separate agents for each cost level and study how the learned policy
+adapts (e.g., wider no-trade bands, less frequent rebalancing).
+
+\subsection{Agent Architecture}
+
+\paragraph{State encoder.}
+The state $s_t$ is processed by a two-layer LSTM with hidden dimension 128,
+followed by a linear projection to a 64-dimensional latent representation
+$z_t$.  The LSTM naturally captures the sequential dynamics of the hedging
+episode (e.g., how Greek exposure has evolved as underlying price moves
+through the session).  A separate feed-forward head processes the instantaneous
+market features $(S_t, \hat\sigma^{(impl)}_t, \hat\sigma^{(real)}_t)$ and
+the portfolio Greeks, and the two representations are concatenated before
+being passed to the actor and critic networks.
+
+\paragraph{SAC policy.}
+We use Soft Actor-Critic \citep{haarnoja2018soft}, which maximizes a
+entropy-augmented objective:
+\[
+  J(\pi) = \mathbb{E}_\pi\!\left[\sum_t \bigl(r_t + \alpha \mathcal{H}(\pi(\cdot|s_t))\bigr)\right],
+\]
+where $\mathcal{H}(\pi(\cdot|s_t))$ is the entropy of the policy at state
+$s_t$ and $\alpha > 0$ is a temperature parameter tuned automatically via
+a dual gradient descent procedure.  Entropy regularization is crucial here:
+it discourages premature convergence to deterministic bang-bang rebalancing
+rules and encourages the agent to maintain a distribution over trade sizes
+that can be smoothly adapted as market conditions shift.
+
+The actor network outputs the mean and log-standard-deviation of a Gaussian
+distribution over $a_t \in \mathbb{R}$; actions are sampled via the
+reparameterization trick.  The critic uses two Q-networks (to mitigate
+overestimation bias) with the same LSTM encoder as the actor.
+
+\paragraph{Training.}
+We pre-fill a replay buffer with $10^4$ randomly initialized episodes, then
+alternate between:
+\begin{enumerate}
+  \item Collecting $B_{collect} = 256$ transition tuples $(s_t, a_t, r_t,
+        s_{t+1})$ by running the current policy in the Heston environment.
+  \item Sampling a minibatch of 256 tuples from the replay buffer and
+        performing gradient updates on the actor, critic, and temperature
+        parameter.
+\end{enumerate}
+Training runs for $10^6$ environment steps, which corresponds to approximately
+$10^4$ full hedging episodes.  A curriculum is applied to the transaction cost
+parameter: we begin training with $c = 0$ (frictionless) for the first $2
+\times 10^5$ steps to establish a baseline hedging policy, then anneal $c$ to
+the target value over the next $2 \times 10^5$ steps.  This prevents the agent
+from collapsing to a ``never trade'' policy early in training.
+
+\subsection{Evaluation Protocol}
+
+\paragraph{Walk-forward backtesting.}
+We evaluate the trained agent on real SPY options data from OptionMetrics in
+a walk-forward setting.  The evaluation period spans 2018--2024 (inclusive of
+the COVID volatility spike in 2020 and the 2022 rate-hike regime), divided
+into overlapping 60-day hedging windows.  For each window, we use the
+Heston calibration fitted to the preceding 6 months of implied vol data.
+The agent's rebalancing decisions are executed at daily closing prices; option
+mark-to-market values are computed from OptionMetrics end-of-day quotes.
+
+\paragraph{Baselines.}
+We compare the RL agent against four baselines:
+\begin{itemize}
+  \item \textbf{No hedge:} hold the options portfolio with no rebalancing.
+  \item \textbf{BS $\Delta$-hedge:} rebalance daily to the Black-Scholes
+        delta computed at the prevailing implied volatility.
+  \item \textbf{BS $\Delta\Gamma$-hedge:} extend the delta hedge with a
+        gamma-neutralizing options trade (where liquid).
+  \item \textbf{Fixed-band heuristic:} rebalance only when net delta drifts
+        beyond a fixed threshold $\epsilon$; we tune $\epsilon$ to match the
+        RL agent's observed turnover, providing a cost-matched comparison.
+\end{itemize}
+
+\paragraph{Statistical metrics.}
+Given the agent's terminal hedging P\&L sequence
+$\{R_i\}_{i=1}^{N_{eval}}$ across evaluation episodes:
+\begin{itemize}
+  \item \textbf{Variance reduction ratio:}
+        $\text{VRR} = 1 - \mathrm{Var}[R^{RL}] / \mathrm{Var}[R^{BS\Delta}]$
+        (higher is better; zero means no improvement over BS delta).
+  \item \textbf{CVaR at 95\%:} expected loss in the worst 5\% of episodes.
+  \item \textbf{Mean and standard deviation of P\&L.}
+  \item \textbf{Turnover:} total number of shares traded per episode,
+        measuring execution cost.
+\end{itemize}
+
+\paragraph{Cost-efficiency Pareto frontier.}
+For each agent trained at a different cost level $c$, we plot the achieved
+(P\&L variance, turnover) pair, tracing a Pareto frontier.  We compare
+the RL agent's frontier against the fixed-band heuristic and BS delta,
+which lie at a single cost level but can be evaluated across multiple
+threshold settings.  An agent that dominates the Pareto frontier (lower
+variance at the same turnover) would constitute a clean positive result.
+
+\paragraph{Regime-stratified evaluation.}
+We stratify the evaluation period into high-volatility (VIX $> 25$) and
+low-volatility (VIX $< 15$) regimes and report all metrics separately.
+This tests whether the agent has implicitly learned regime-adaptive
+rebalancing -- a property that the recurrent state encoder should enable
+but that the BS baselines cannot provide.
+
+\subsection{Software and Compute}
+
+The simulation and training pipeline will be implemented in Python using
+\texttt{gymnasium} for the environment interface, \texttt{stable-baselines3}
+for the SAC implementation (extended with the LSTM encoder), and
+\texttt{pytorch} for neural network components.  Options pricing in the
+Heston model uses \texttt{py\_vollib} or a custom Fourier inversion
+implementation.  Experiments will be run on Hoffman2 (UCLA's HPC cluster)
+using a single A100 GPU node; training is expected to require approximately
+4--6 hours per agent configuration.
+
+% -------------------------------------------------------------------
+\section{Expected Contributions}
+% -------------------------------------------------------------------
+
+This project contributes an end-to-end deep RL framework for options portfolio
+hedging with the following specific claims to novelty:
+
+\begin{itemize}
+  \item \textbf{Explicit MDP formulation for portfolio hedging.}
+        We provide a formally specified, multi-position MDP with incremental
+        reward signals, extending the single-option Deep Hedging framework
+        to books with multiple strikes and expiries.
+
+  \item \textbf{SAC with recurrent state encoding.}
+        We apply Soft Actor-Critic with an LSTM state encoder to the
+        continuous-action hedging problem, providing off-policy sample
+        efficiency and entropy regularization that naturally yields
+        smooth, cost-adapted rebalancing policies.
+
+  \item \textbf{Cost-efficiency Pareto analysis.}
+        By training agents across a range of transaction cost parameters,
+        we produce a Pareto frontier of (hedging error variance, turnover)
+        pairs, enabling a quantitative comparison to rule-based heuristics
+        that is not present in prior work.
+
+  \item \textbf{Regime-stratified evaluation on real data.}
+        Walk-forward evaluation on OptionMetrics data across distinct
+        volatility regimes (including the 2020 COVID spike and 2022
+        rate-hike period) provides an out-of-sample stress test that goes
+        beyond simulation-only evaluation.
+
+  \item \textbf{Empirical baseline for options RL research.}
+        The complete, reproducible pipeline (environment, agent, evaluation)
+        provides a baseline for future work on multi-asset options hedging,
+        RL-based vega/gamma management, and integration of alternative
+        state representations such as graph-structured volatility surface
+        features.
+\end{itemize}
+
+% -------------------------------------------------------------------
+\bibliographystyle{apalike}
+\begin{thebibliography}{99}
+
+\bibitem[Almgren and Chriss(2001)]{almgren2001optimal}
+Almgren, R., and Chriss, N. (2001).
+Optimal execution of portfolio transactions.
+\textit{Journal of Risk}, 3(2), 5--39.
+
+\bibitem[Bertsimas et al.(2000)]{bertsimas2000hedging}
+Bertsimas, D., Kogan, L., and Lo, A. W. (2000).
+When is time continuous?
+\textit{Journal of Financial Economics}, 55(2), 173--204.
+
+\bibitem[Black and Scholes(1973)]{black1973pricing}
+Black, F., and Scholes, M. (1973).
+The pricing of options and corporate liabilities.
+\textit{Journal of Political Economy}, 81(3), 637--654.
+
+\bibitem[Broadie and Kaya(2006)]{broadie2006exact}
+Broadie, M., and Kaya, {\"O}. (2006).
+Exact simulation of stochastic volatility and other affine jump diffusion processes.
+\textit{Operations Research}, 54(2), 217--231.
+
+\bibitem[Buehler et al.(2019)]{buehler2019deep}
+Buehler, H., Gonon, L., Teichmann, J., and Wood, B. (2019).
+Deep hedging.
+\textit{Quantitative Finance}, 19(8), 1271--1291.
+
+\bibitem[Cao et al.(2021)]{cao2021deep}
+Cao, J., Chen, J., Hull, J., and Poulos, Z. (2021).
+Using neural networks for pricing and hedging under non-linear transaction costs.
+\textit{Journal of Computational Finance}, 24(3), 29--59.
+
+\bibitem[Carbonneau(2021)]{carbonneau2021deep}
+Carbonneau, A. (2021).
+Deep hedging of long-term financial derivatives.
+\textit{Insurance: Mathematics and Economics}, 99, 327--340.
+
+\bibitem[Du et al.(2020)]{du2020deep}
+Du, J., Jin, M., Kolm, P. N., Ritter, G., Wang, Y., and Zhang, B. (2020).
+Deep reinforcement learning for option replication and hedging.
+\textit{Journal of Financial Data Science}, 2(4), 90--100.
+
+\bibitem[Haarnoja et al.(2018)]{haarnoja2018soft}
+Haarnoja, T., Zhou, A., Abbeel, P., and Levine, S. (2018).
+Soft actor-critic: Off-policy maximum entropy deep reinforcement learning
+with a stochastic actor.
+\textit{Proceedings of ICML 2018}.
+
+\bibitem[Halperin(2017)]{halperin2017qlbs}
+Halperin, I. (2017).
+QLBS: Q-Learner in the Black-Scholes(-Merton) worlds.
+\textit{arXiv preprint arXiv:1712.04609}.
+
+\bibitem[Heston(1993)]{heston1993closed}
+Heston, S. L. (1993).
+A closed-form solution for options with stochastic volatility
+with applications to bond and currency options.
+\textit{Review of Financial Studies}, 6(2), 327--343.
+
+\bibitem[Hodges and Neuberger(1989)]{hodges1989optimal}
+Hodges, S. D., and Neuberger, A. (1989).
+Optimal replication of contingent claims under transaction costs.
+\textit{Review of Futures Markets}, 8(2), 222--239.
+
+\bibitem[Jiang et al.(2017)]{jiang2017deep}
+Jiang, Z., Xu, D., and Liang, J. (2017).
+A deep reinforcement learning framework for the financial portfolio
+management problem.
+\textit{arXiv preprint arXiv:1706.10059}.
+
+\bibitem[Kolm and Ritter(2019)]{kolm2019dynamic}
+Kolm, P. N., and Ritter, G. (2019).
+Dynamic replication and hedging: A reinforcement learning approach.
+\textit{Journal of Financial Data Science}, 1(1), 159--171.
+
+\bibitem[Leland(1985)]{leland1985option}
+Leland, H. E. (1985).
+Option pricing and replication with transactions costs.
+\textit{Journal of Finance}, 40(5), 1283--1301.
+
+\bibitem[Merton(1973)]{merton1973theory}
+Merton, R. C. (1973).
+Theory of rational option pricing.
+\textit{Bell Journal of Economics and Management Science}, 4(1), 141--183.
+
+\bibitem[Nevmyvaka et al.(2006)]{nevmyvaka2006reinforcement}
+Nevmyvaka, Y., Feng, Y., and Kearns, M. (2006).
+Reinforcement learning for optimized trade execution.
+\textit{Proceedings of ICML 2006}.
+
+\bibitem[Spooner et al.(2018)]{spooner2018market}
+Spooner, M., Savani, R., and Hambly, B. (2018).
+Market making via reinforcement learning.
+\textit{Proceedings of AAMAS 2018}.
+
+\bibitem[Whalley and Wilmott(1997)]{whalley1997asymptotic}
+Whalley, A. E., and Wilmott, P. (1997).
+An asymptotic analysis of an optimal hedging model for option pricing
+under transaction costs.
+\textit{Mathematical Finance}, 7(3), 307--324.
+
+\end{thebibliography}
+
+\end{document}
