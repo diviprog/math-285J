@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local tooling
+.venv/
+venv/
+.env
+.env.*
+.mplconfig/
+
+# Generated experiment artifacts
+checkpoints/
+logs/
+outputs/
+results*.png
+*.zip
+
+# Raw/proprietary datasets
+data/*.csv
+!data/README.md
+!data/.gitkeep
+
+# OS/editor noise
+.DS_Store
+.idea/
+.vscode/
