@@ -70,6 +70,14 @@ Run a short smoke test suite:
 pytest
 ```
 
+Sync the nested paper source to Overleaf:
+
+```bash
+./scripts/sync_overleaf.sh
+```
+
+The script copies only `paper/` into the Overleaf remote's paper-root branch.
+
 ## Current Status
 
 This is not yet the final dual-head SAC-LSTM experiment. The present code proves out the major interfaces, documents the research plan, and provides reproducible smoke tests for pricing, factor extraction, fallback dynamics, and portfolio-environment accounting.
