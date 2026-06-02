@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+*.pyc
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
@@ -14,12 +15,25 @@ venv/
 .env.*
 .mplconfig/
 
-# Generated experiment artifacts
-checkpoints/
-logs/
-outputs/
-results*.png
+# Model checkpoints and generated experiment artifacts
+*.pth
+*.pt
 *.zip
+checkpoints/*.pth
+checkpoints/*.pt
+checkpoints/**/*.pth
+checkpoints/**/*.pt
+logs/*
+!logs/.gitkeep
+logs/*.out
+logs/*.err
+logs/*.log
+runs/
+outputs/
+results/*.png
+results/*.csv
+!results/.gitkeep
+figures/
 
 # Raw/proprietary datasets
 data/*.csv
