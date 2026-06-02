@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
 
 import numpy as np
 import pandas as pd
 
-from iv_surface import BETA_COLUMNS, build_factor_history_from_csv
-from jivr import calibrate_jivr_fallback, simulate_jivr_paths
-from portfolio_env import FactorPortfolioHedgingEnv
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.data.iv_surface import BETA_COLUMNS, build_factor_history_from_csv
+from src.data.jivr import calibrate_jivr_fallback, simulate_jivr_paths
+from src.envs.portfolio_env import FactorPortfolioHedgingEnv
 
 
 DEFAULT_OPTIONS = Path("data/linuuavjvzqvzeap.csv")
@@ -18,6 +23,7 @@ DEFAULT_SPOT = Path("data/ktt2jj0a8kliafsk.csv")
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments for the dry-run pipeline."""
     parser = argparse.ArgumentParser(description="Run a small real-data-to-JIVR-factor hedging dry run.")
     parser.add_argument("--options", type=Path, default=DEFAULT_OPTIONS, help="OptionMetrics options CSV.")
     parser.add_argument("--spot", type=Path, default=DEFAULT_SPOT, help="SPX security prices CSV.")
@@ -30,12 +36,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def add_returns(factors: pd.DataFrame) -> pd.DataFrame:
+    """Add log spot returns to a fitted factor history."""
     factors = factors.sort_values("date").reset_index(drop=True).copy()
     factors["return"] = np.log(factors["spot"]).diff().fillna(0.0)
     return factors
 
 
 def run_delta_heuristic(env: FactorPortfolioHedgingEnv) -> dict:
+    """Run a simple delta-neutral underlying hedge heuristic."""
     obs, _ = env.reset()
     terminated = False
     truncated = False
@@ -57,6 +65,7 @@ def run_delta_heuristic(env: FactorPortfolioHedgingEnv) -> dict:
 
 
 def main() -> None:
+    """Execute the dry-run factor extraction, simulation, and hedging pipeline."""
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 

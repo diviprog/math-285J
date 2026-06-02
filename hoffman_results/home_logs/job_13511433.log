@@ -1,0 +1,5 @@
+Loading conda/23.11.0
+  Loading requirement: miniforge/23.11.0
+Unable to load any of {libcudnn_graph.so.9.1.0, libcudnn_graph.so.9.1, libcudnn_graph.so.9, libcudnn_graph.so}
+Invalid handle. Cannot load symbol cudnnGetVersion
+/work/UGE/8.6.4/g8/job_scripts/13511433: line 19: 18519 Aborted                 (core dumped) python train_multitask.py --config configs/multitask_baseline.yaml

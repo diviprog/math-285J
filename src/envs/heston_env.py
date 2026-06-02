@@ -30,6 +30,8 @@ _GL_X, _GL_W = roots_laguerre(64)
 
 @dataclass(frozen=True)
 class HestonParams:
+    """Risk-neutral Heston model parameters."""
+
     kappa: float = KAPPA
     theta: float = THETA
     sigma_v: float = SIGMA_V
@@ -40,6 +42,7 @@ class HestonParams:
 
 
 def bs_call_price(s: float, k: float, tau: float, vol: float, r: float = R) -> float:
+    """Price a Black-Scholes call option."""
     if tau <= 0:
         return max(s - k, 0.0)
     vol = max(float(vol), 1e-6)
@@ -50,6 +53,7 @@ def bs_call_price(s: float, k: float, tau: float, vol: float, r: float = R) -> f
 
 
 def bs_call_delta(s: float, k: float, tau: float, vol: float, r: float = R) -> float:
+    """Return the Black-Scholes call delta."""
     if tau <= 0:
         return 1.0 if s > k else 0.0
     vol = max(float(vol), 1e-6)
@@ -58,6 +62,7 @@ def bs_call_delta(s: float, k: float, tau: float, vol: float, r: float = R) -> f
 
 
 def bs_call_gamma(s: float, k: float, tau: float, vol: float, r: float = R) -> float:
+    """Return the Black-Scholes call gamma."""
     if tau <= 0:
         return 0.0
     vol = max(float(vol), 1e-6)
@@ -67,6 +72,7 @@ def bs_call_gamma(s: float, k: float, tau: float, vol: float, r: float = R) -> f
 
 
 def bs_call_vega(s: float, k: float, tau: float, vol: float, r: float = R) -> float:
+    """Return the Black-Scholes call vega."""
     if tau <= 0:
         return 0.0
     vol = max(float(vol), 1e-6)
@@ -106,6 +112,7 @@ def heston_cf(u: np.ndarray | complex, s: float, v: float, tau: float, params: H
 
 @lru_cache(maxsize=200_000)
 def heston_call_price_cached(s_key: int, v_key: int, tau_key: int, k_key: int = 10000) -> float:
+    """Look up a rounded Heston call price through the LRU cache."""
     s = s_key / 100.0
     v = v_key / 10000.0
     tau = tau_key / 100000.0
@@ -133,10 +140,12 @@ def heston_call_price(s: float, k: float, tau: float, v: float, params: HestonPa
 
 
 def heston_call_price_fast(s: float, v: float, tau: float, k: float = STRIKE) -> float:
+    """Price a Heston call using rounded cached inputs."""
     return heston_call_price_cached(int(round(s * 100)), int(round(v * 10000)), int(round(tau * 100000)), int(round(k * 100)))
 
 
 def implied_vol_from_price(price: float, s: float, k: float, tau: float, r: float = R) -> float:
+    """Invert a call price to Black-Scholes implied volatility."""
     if tau <= 0:
         return max(np.sqrt(V0), 1e-6)
     intrinsic = max(s - k * np.exp(-r * tau), 0.0)
@@ -179,12 +188,14 @@ class HestonHedgingEnv(gym.Env):
         transaction_cost: float = TCOST,
         episode_seed: int | None = None,
         psi_override: dict | None = None,
+        H: int = 5,
     ):
         super().__init__()
         self.params = HestonParams(**psi_override) if psi_override is not None else HestonParams()
         self.psi_override = psi_override
         self.transaction_cost = transaction_cost
         self.episode_seed = episode_seed
+        self.H = int(H)
         self.rng = np.random.default_rng(seed)
         self.action_space = spaces.Box(low=np.array([-5.0], dtype=np.float32), high=np.array([5.0], dtype=np.float32))
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(8,), dtype=np.float32)
@@ -207,10 +218,12 @@ class HestonHedgingEnv(gym.Env):
             self.prices = np.array(
                 [heston_call_price(self.s_path[i], STRIKE, self._tau(i), self.v_path[i], self.params) for i in range(EXPIRY_DAYS + 1)]
             )
+        self.beta_path = self._build_beta_path()
         return self._obs(), {}
 
     def step(self, action):
         trade = float(np.clip(np.asarray(action, dtype=np.float64).reshape(-1)[0], -5.0, 5.0))
+        forecast_t = self.t
         s_t = float(self.s_path[self.t])
         cost = self.transaction_cost * abs(trade) * s_t
         self.hedge += trade
@@ -231,8 +244,44 @@ class HestonHedgingEnv(gym.Env):
             "hedge": self.hedge,
             "trade": trade,
             "option_price": float(self.prices[self.t]),
+            "future_betas": self._get_future_betas(forecast_t, self.H),
         }
         return self._obs(), float(reward), terminated, False, info
+
+    def _build_beta_path(self) -> np.ndarray:
+        betas = np.zeros((EXPIRY_DAYS + 1, 5), dtype=np.float64)
+        for i in range(EXPIRY_DAYS + 1):
+            s = float(self.s_path[i])
+            v = float(self.v_path[i])
+            tau = self._tau(i)
+            price = float(self.prices[i])
+            iv = implied_vol_from_price(price, s, STRIKE, tau)
+            vol_of_vol = self.params.sigma_v * np.sqrt(max(v, 1e-8))
+            betas[i] = np.array(
+                [
+                    iv,
+                    np.log1p(max(tau, 0.0)),
+                    self.params.rho * iv,
+                    vol_of_vol,
+                    self.params.rho * vol_of_vol,
+                ],
+                dtype=np.float64,
+            )
+        return betas
+
+    def _get_future_betas(self, t: int, H: int) -> np.ndarray:
+        if not hasattr(self, "beta_path"):
+            raise RuntimeError("beta_path is unavailable; call reset() before stepping.")
+
+        horizon = int(H)
+        if horizon < 0:
+            raise ValueError("H must be non-negative.")
+
+        start = int(t) + 1
+        end = start + horizon
+        idx = np.arange(start, end)
+        idx = np.minimum(idx, len(self.beta_path) - 1)
+        return self.beta_path[idx].T.copy()
 
     def _tau(self, idx: int | None = None) -> float:
         idx = self.t if idx is None else idx
@@ -265,3 +314,14 @@ class HestonHedgingEnv(gym.Env):
             "hedge": self.hedge,
             "pnl": self.pnl_path[-1],
         }
+
+
+HestonEnv = HestonHedgingEnv
+
+
+if __name__ == "__main__":
+    env = HestonEnv(H=5)
+    env.reset()
+    for _ in range(3):
+        _, _, _, _, info = env.step(np.array([0.0], dtype=np.float32))
+        assert info["future_betas"].shape == (5, 5)

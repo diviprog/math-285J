@@ -3,10 +3,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from heston_env import HestonHedgingEnv, bs_call_price
-from iv_surface import BETA_COLUMNS, fit_iv_surface_factors, reconstruct_iv
-from jivr import calibrate_jivr_fallback, simulate_jivr_paths
-from portfolio_env import FactorPortfolioHedgingEnv
+from src.data.iv_surface import BETA_COLUMNS, fit_iv_surface_factors, reconstruct_iv
+from src.data.jivr import calibrate_jivr_fallback, simulate_jivr_paths
+from src.envs.heston_env import HestonHedgingEnv, bs_call_price
+from src.envs.portfolio_env import FactorPortfolioHedgingEnv
 
 
 def test_black_scholes_price_is_positive() -> None:

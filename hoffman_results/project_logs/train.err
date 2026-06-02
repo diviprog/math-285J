@@ -1,0 +1,18 @@
+/work/UGE/8.6.4/g12/job_scripts/13411462: line 11: conda: command not found
+  File "train.py", line 18
+    parser.add_argument("--eval-seed", type=int, default=10_000, help="First deterministic held-out episode seed.")
+                                                              ^
+SyntaxError: invalid syntax
+/work/UGE/8.6.4/g10/job_scripts/13413032: line 10: module: command not found
+/work/UGE/8.6.4/g10/job_scripts/13413032: line 11: conda: command not found
+  File "train.py", line 18
+    parser.add_argument("--eval-seed", type=int, default=10_000, help="First deterministic held-out episode seed.")
+                                                              ^
+SyntaxError: invalid syntax
+/work/UGE/8.6.4/g11/job_scripts/13413096: line 10: /etc/profile.d/modules.sh: No such file or directory
+/work/UGE/8.6.4/g11/job_scripts/13413096: line 11: module: command not found
+/work/UGE/8.6.4/g11/job_scripts/13413096: line 12: activate: No such file or directory
+  File "train.py", line 24
+    def main() -> None:
+               ^
+SyntaxError: invalid syntax

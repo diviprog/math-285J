@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import random
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,12 @@ import yaml
 from torch.distributions import Normal
 from torch.utils.tensorboard import SummaryWriter
 
-from portfolio_env import FactorPortfolioHedgingEnv as PortfolioEnv
-from portfolio_env import OptionSpec
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.envs.portfolio_env import FactorPortfolioHedgingEnv as PortfolioEnv
+from src.envs.portfolio_env import OptionSpec
 
 
 LOG_STD_MIN = -20.0
@@ -29,6 +34,7 @@ BETA_COLUMN_CANDIDATES = (
 
 
 def seed_everything(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch for reproducible training."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -39,20 +45,48 @@ def seed_everything(seed: int) -> None:
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
+    """Load a YAML config and normalize sectioned research configs."""
     with Path(path).open("r") as f:
         cfg = yaml.safe_load(f)
-    return cfg
+    return normalize_config(cfg)
+
+
+def normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Flatten sectioned configs into the legacy training dictionary."""
+    if not {"env", "agent", "training", "eval"}.issubset(cfg):
+        return cfg
+
+    agent = dict(cfg.get("agent", {}))
+    training = dict(cfg.get("training", {}))
+    eval_cfg = dict(cfg.get("eval", {}))
+    normalized: dict[str, Any] = {
+        "env": dict(cfg.get("env", {})),
+        "seed": cfg.get("seed", training.get("seed", 42)),
+        "device": cfg.get("device", training.get("device", "auto")),
+        "iv_factors_path": cfg.get("iv_factors_path", "iv_factors.csv"),
+        "checkpoint_dir": cfg.get("checkpoint_dir", training.get("checkpoint_dir", "checkpoints/")),
+        "log_dir": cfg.get("log_dir", training.get("log_dir", "runs/")),
+        "eval": eval_cfg,
+    }
+    normalized.update(agent)
+    normalized.update(training)
+    return normalized
 
 
 def _resolve_path(path: str | Path) -> Path:
+    """Resolve paths relative to the current working directory or repo root."""
     candidate = Path(path)
     if candidate.exists():
         return candidate
-    fallback = Path(candidate.name)
+    root_candidate = ROOT / candidate
+    if root_candidate.exists():
+        return root_candidate
+    fallback = ROOT / candidate.name
     return fallback if fallback.exists() else candidate
 
 
 def _load_beta_history(path: str | Path) -> np.ndarray:
+    """Load five IV factor columns from a CSV file."""
     factor_path = _resolve_path(path)
     if not factor_path.exists():
         raise FileNotFoundError(f"IV-factor file not found: {path}")
@@ -65,6 +99,7 @@ def _load_beta_history(path: str | Path) -> np.ndarray:
 
 
 def _sample_beta_path(beta_history: np.ndarray, length: int, rng: np.random.Generator) -> np.ndarray:
+    """Sample or tile a contiguous beta path for one episode."""
     history = np.asarray(beta_history, dtype=np.float64)
     if history.ndim != 2 or history.shape[1] != 5:
         raise ValueError(f"Expected beta history with shape (n, 5), got {history.shape}.")
@@ -76,6 +111,7 @@ def _sample_beta_path(beta_history: np.ndarray, length: int, rng: np.random.Gene
 
 
 def _simulate_spot_path(length: int, env_cfg: dict[str, Any], rng: np.random.Generator) -> np.ndarray:
+    """Simulate a geometric Brownian spot path for the portfolio environment."""
     start_spot = float(env_cfg.get("start_spot", 100.0))
     dt = float(env_cfg.get("dt", 1 / 252))
     mu = float(env_cfg.get("spot_mu", 0.0))
@@ -85,6 +121,7 @@ def _simulate_spot_path(length: int, env_cfg: dict[str, Any], rng: np.random.Gen
 
 
 def _option_spec(row: dict[str, Any]) -> OptionSpec:
+    """Build an option specification from a config mapping."""
     return OptionSpec(
         moneyness=float(row["moneyness"]),
         dte=int(row["dte"]),
@@ -94,6 +131,7 @@ def _option_spec(row: dict[str, Any]) -> OptionSpec:
 
 
 def _future_betas(beta_path: np.ndarray, t: int, H: int) -> np.ndarray:
+    """Return the H-step-ahead beta target in factor-by-horizon layout."""
     start = int(t) + 1
     idx = np.arange(start, start + int(H))
     idx = np.minimum(idx, len(beta_path) - 1)
@@ -101,11 +139,13 @@ def _future_betas(beta_path: np.ndarray, t: int, H: int) -> np.ndarray:
 
 
 def reset_env(env: PortfolioEnv) -> np.ndarray:
+    """Reset a Gym/Gymnasium-style environment and return the observation."""
     reset_out = env.reset()
     return np.asarray(reset_out[0] if isinstance(reset_out, tuple) else reset_out, dtype=np.float32)
 
 
 def step_env(env: PortfolioEnv, action: np.ndarray, H: int) -> tuple[np.ndarray, float, bool, dict[str, Any]]:
+    """Step an environment and attach forecast targets plus turnover."""
     step_out = env.step(action)
     if len(step_out) == 5:
         next_obs, reward, terminated, truncated, info = step_out
@@ -119,6 +159,7 @@ def step_env(env: PortfolioEnv, action: np.ndarray, H: int) -> tuple[np.ndarray,
 
 
 def make_env(cfg: dict[str, Any], seed: int | None = None, episode_seed: int | None = None) -> PortfolioEnv:
+    """Construct one seeded portfolio hedging environment from config."""
     env_seed = int(episode_seed if episode_seed is not None else (seed if seed is not None else cfg["seed"]))
     env_cfg = cfg.get("env", {})
     rng = np.random.default_rng(env_seed)
@@ -176,6 +217,8 @@ class ReplayBuffer:
 
 
 class SharedLSTMEncoder(nn.Module):
+    """Shared LSTM encoder used by actor, critics, and forecast head."""
+
     def __init__(self, input_dim: int, hidden_size: int = 256, lstm_layers: int = 2):
         super().__init__()
         self.lstm = nn.LSTM(input_dim, hidden_size, lstm_layers, batch_first=True)
@@ -188,6 +231,8 @@ class SharedLSTMEncoder(nn.Module):
 
 
 class Actor(nn.Module):
+    """Squashed Gaussian SAC actor with action bounds."""
+
     def __init__(self, encoder: SharedLSTMEncoder, hidden_size: int, action_dim: int, action_low: np.ndarray, action_high: np.ndarray):
         super().__init__()
         self.encoder = encoder
@@ -217,6 +262,8 @@ class Actor(nn.Module):
 
 
 class Critic(nn.Module):
+    """SAC critic network sharing the sequence encoder."""
+
     def __init__(self, encoder: SharedLSTMEncoder, hidden_size: int, action_dim: int):
         super().__init__()
         self.encoder = encoder
@@ -234,6 +281,8 @@ class Critic(nn.Module):
 
 
 class ForecastHead(nn.Module):
+    """Auxiliary head forecasting future IV surface factors."""
+
     def __init__(self, encoder: SharedLSTMEncoder, hidden_size: int, H: int):
         super().__init__()
         self.H = int(H)
@@ -244,6 +293,8 @@ class ForecastHead(nn.Module):
 
 
 class MultiTaskSAC(nn.Module):
+    """Multi-task SAC module with shared hedging and forecasting features."""
+
     def __init__(self, obs_dim: int, action_dim: int, action_low: np.ndarray, action_high: np.ndarray, cfg: dict[str, Any]):
         super().__init__()
         hidden_size = int(cfg["hidden_size"])
@@ -265,12 +316,14 @@ class MultiTaskSAC(nn.Module):
 
 
 def soft_update(source: nn.Module, target: nn.Module, tau: float) -> None:
+    """Polyak-average parameters from source into target."""
     with torch.no_grad():
         for source_param, target_param in zip(source.parameters(), target.parameters()):
             target_param.data.mul_(1.0 - tau).add_(source_param.data, alpha=tau)
 
 
 def cvar(values: list[float], alpha: float = 0.95) -> float:
+    """Compute empirical lower-tail CVaR for episode returns."""
     if not values:
         return float("nan")
     arr = np.asarray(values, dtype=np.float64)
@@ -280,6 +333,7 @@ def cvar(values: list[float], alpha: float = 0.95) -> float:
 
 
 def save_checkpoint(path: Path, model: MultiTaskSAC, target1: Critic, target2: Critic, log_alpha: torch.Tensor, cfg: dict[str, Any], step: int) -> None:
+    """Persist model, target critics, entropy state, and config."""
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
@@ -295,6 +349,7 @@ def save_checkpoint(path: Path, model: MultiTaskSAC, target1: Critic, target2: C
 
 
 def train(cfg: dict[str, Any]) -> None:
+    """Train the multi-task SAC agent according to a normalized config."""
     seed = int(cfg["seed"])
     seed_everything(seed)
     device_name = str(cfg.get("device", "auto")).lower()
@@ -446,6 +501,7 @@ def train(cfg: dict[str, Any]) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments for multi-task SAC training."""
     parser = argparse.ArgumentParser(description="Train multi-task SAC with an auxiliary IV-beta forecast head.")
     parser.add_argument("--config", required=True, help="Path to YAML config.")
     parser.add_argument("--steps", type=int, default=None, help="Override n_steps from the config.")

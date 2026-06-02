@@ -8,12 +8,14 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from heston_env import R, bs_call_delta, bs_call_gamma, bs_call_price, bs_call_vega
-from iv_surface import reconstruct_iv
+from src.data.iv_surface import reconstruct_iv
+from src.envs.heston_env import R, bs_call_delta, bs_call_gamma, bs_call_price, bs_call_vega
 
 
 @dataclass(frozen=True)
 class OptionSpec:
+    """Static option contract specification for portfolio construction."""
+
     moneyness: float
     dte: int
     cp_flag: str
@@ -28,11 +30,13 @@ DEFAULT_BOOK = (
 
 
 def _bs_put_price(s: float, k: float, tau: float, vol: float, r: float = R) -> float:
+    """Price a Black-Scholes put by put-call parity."""
     call = bs_call_price(s, k, tau, vol, r)
     return float(call - s + k * np.exp(-r * tau))
 
 
 def _option_price_delta_gamma_vega(s: float, k: float, tau: float, vol: float, cp_flag: str) -> tuple[float, float, float, float]:
+    """Return Black-Scholes price, delta, gamma, and vega for a call or put."""
     cp = cp_flag.upper()
     if cp.startswith("P"):
         price = _bs_put_price(s, k, tau, vol)

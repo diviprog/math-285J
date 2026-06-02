@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+import sys
 
 import numpy as np
 import pandas as pd
 
-from iv_surface import BETA_COLUMNS
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.data.iv_surface import BETA_COLUMNS
 
 
 @dataclass(frozen=True)
 class JIVRParams:
+    """Parameters for fallback JIVR-style factor dynamics."""
+
     mu: np.ndarray
     transition: np.ndarray
     shock_chol: np.ndarray

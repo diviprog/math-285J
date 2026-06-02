@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from heston_env import (
+from src.envs.heston_env import (
     EXPIRY_DAYS,
     STRIKE,
     TCOST,
@@ -19,6 +19,8 @@ from heston_env import (
 
 @dataclass
 class BacktestResult:
+    """Container for baseline PnL and turnover paths."""
+
     name: str
     pnl: np.ndarray
     turnover: np.ndarray
@@ -26,6 +28,7 @@ class BacktestResult:
 
 
 def _episode_prices(s_path: np.ndarray, v_path: np.ndarray) -> np.ndarray:
+    """Price the option along one simulated Heston episode."""
     return np.array(
         [heston_call_price_fast(s_path[i], v_path[i], max((EXPIRY_DAYS - i) / 252.0, 0.0)) for i in range(EXPIRY_DAYS + 1)],
         dtype=np.float64,
@@ -33,6 +36,7 @@ def _episode_prices(s_path: np.ndarray, v_path: np.ndarray) -> np.ndarray:
 
 
 def run_policy_episode(seed: int, policy: str, transaction_cost: float = TCOST) -> tuple[float, float]:
+    """Run one baseline hedging policy episode."""
     s_path, v_path = simulate_heston_path(seed=seed)
     prices = _episode_prices(s_path, v_path)
     hedge = 0.0
@@ -61,6 +65,7 @@ def run_policy_episode(seed: int, policy: str, transaction_cost: float = TCOST) 
 
 
 def run_baselines(n_episodes: int = 500, seed: int = 10_000) -> dict[str, BacktestResult]:
+    """Run all classical baselines over a seed range."""
     seeds = np.arange(seed, seed + n_episodes)
     results: dict[str, BacktestResult] = {}
     for policy, name in [("bs_delta", "BS delta"), ("no_hedge", "No hedge")]:

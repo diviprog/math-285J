@@ -1,0 +1,32 @@
+# Smoke test run: lambda=0.5, H=5, portfolio_env
+seed: 42
+device: auto
+iv_factors_path: data/iv_factors.csv
+checkpoint_dir: checkpoints/
+log_dir: runs/
+
+env:
+  T: 60
+  dt: 0.003968
+  transaction_cost: 0.001
+  cvar_alpha: 0.95
+
+agent:
+  lambda_forecast: 0.5
+  H: 5
+  hidden_size: 256
+  lstm_layers: 2
+  gamma: 0.99
+  tau: 0.005
+
+training:
+  n_steps: 50
+  batch_size: 256
+  replay_buffer_size: 100000
+  lr_actor: 3e-4
+  lr_critic: 3e-4
+  lr_forecast: 1e-3
+
+eval:
+  n_episodes: 5
+  output_dir: results/

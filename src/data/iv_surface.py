@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 
 import numpy as np
 import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 BETA_COLUMNS = ["beta_level", "beta_term", "beta_skew", "beta_smile", "beta_smirk"]
@@ -14,6 +19,8 @@ BETA_COLUMNS = ["beta_level", "beta_term", "beta_skew", "beta_smile", "beta_smir
 
 @dataclass(frozen=True)
 class SurfaceFit:
+    """Daily low-rank IV-surface fit summary."""
+
     date: pd.Timestamp
     spot: float
     n_options: int
@@ -96,7 +103,7 @@ def build_factor_history(
     min_rows: int = 5,
 ) -> pd.DataFrame:
     """Fit surface factors for every date available in an in-memory option table."""
-    from data_loader import get_iv_surface
+    from src.data.data_loader import get_iv_surface
 
     rows = []
     for date in options_df["date"].drop_duplicates().sort_values():

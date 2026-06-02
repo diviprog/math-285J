@@ -43,22 +43,32 @@ Rolling windows:
 
 ## Cleaning Assumptions
 
-Required cleaning:
+Implemented option-chain cleaning in `src.data.data_loader.clean_options`:
 
 - Parse `date` and `exdate`.
 - Divide OptionMetrics `strike_price` by 1000.
 - Compute `mid_price = (best_bid + best_offer) / 2`.
 - Compute `dte = (exdate - date).days`.
-- Drop missing `impl_volatility`.
-- Drop `dte <= 0`.
+- Drop missing `impl_volatility`, `dte <= 0`, `best_bid <= 0`,
+  `mid_price <= 0`, and quotes where
+  `(best_offer - best_bid) / mid_price > 0.5`.
+- Join SPX closes on `date` and compute `moneyness = strike / spot`.
+- Keep moneyness `[0.85, 1.15]`.
+- Keep DTE `[7, 90]`.
+- Drop duplicate `(date, exdate, strike_price, cp_flag)` rows, keeping the
+  highest-volume row when `volume` is present.
+- Print the cleaned date range, pre/post row counts, unique date count, and
+  dates with fewer than five remaining options.
 
 Backtest-quality filters still needed:
 
-- Remove crossed quotes.
-- Remove zero or negative bid/ask prices where they make marks unusable.
 - Handle stale quotes and missing marks.
 - Decide minimum volume/open-interest requirements.
 - Preserve `optionid` to track instruments through time.
+- Validate calibration coverage with
+  `src.data.data_loader.validate_calibration_windows(options_df, spot_df, start, end)`,
+  which warns for months without at least one date containing 10 or more
+  cleaned options.
 
 ## IV Surface Assumptions
 
@@ -77,9 +87,9 @@ beta_t = (
 Surface fitting domain:
 
 - Near-ATM moneyness should be the main calibration region.
-- Current loader uses moneyness `[0.90, 1.10]` and DTE `[7, 90]`.
-- Proposal data table also mentions `[0.85, 1.15]`; this should become an
-  experiment/config option rather than an undocumented discrepancy.
+- The cleaned analysis dataset uses moneyness `[0.85, 1.15]` and DTE `[7, 90]`.
+- `get_iv_surface` can still apply a narrower downstream surface-fitting
+  window if a particular experiment needs it.
 
 Open implementation choice:
 

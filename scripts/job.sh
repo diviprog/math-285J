@@ -11,4 +11,4 @@ source /etc/profile.d/modules.sh
 module load conda/23.11.0
 source activate hedging
 export OMP_NUM_THREADS=4
-python train.py
+python src/agents/train_multitask.py --config configs/multitask_baseline.yaml
