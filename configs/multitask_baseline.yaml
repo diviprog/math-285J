@@ -1,9 +1,21 @@
-# Baseline run: lambda=0.5, H=5, portfolio_env
-seed: 42
-device: auto
-iv_factors_path: iv_factors.csv
-checkpoint_dir: checkpoints/
-log_dir: runs/
+# Config: lambda=0.0, H=5 — baseline
+lambda_forecast: 0.0
+H: 5
+n_steps: 1000000
+batch_size: 256
+replay_buffer_size: 100000
+lr_actor: 3e-4
+lr_critic: 3e-4
+lr_forecast: 1e-3
+hidden_size: 256
+lstm_layers: 2
+gamma: 0.99
+tau: 0.005
+
+forecast_loss:
+  ar1_coeffs: [0.9467, 0.7506, 0.7481, 0.7791, 0.2424]
+  beta_std_warmup_steps: 10000
+  beta_std_override: [0.03023565570291514, 0.008393237408637712, 0.006061436450579058, 0.004963990620441269, 0.005002762830102773]
 
 env:
   T: 60
@@ -12,6 +24,10 @@ env:
   n_options: 3
   strikes: [0.9, 1.0, 1.1]
   expiries: [30, 63]
+  beta_bar: [0.20, -0.05, -0.08, 0.03, 0.02]
+  rho_lev: -0.65
+  A_diag: [-0.02, -0.015, -0.010, -0.012, -0.008]
+  B_vec: [2.5, 0.8, -1.2, 0.5, -0.3]
   underlying_cost_bps: 1.0
   option_cost_bps: 5.0
   book:
@@ -33,22 +49,16 @@ env:
     cp_flag: C
     quantity: 1.0
 
-agent:
-  lambda_forecast: 0.5
-  H: 5
-  hidden_size: 256
-  lstm_layers: 2
-  gamma: 0.99
-  tau: 0.005
-
-training:
-  n_steps: 1000000
-  batch_size: 256
-  replay_buffer_size: 100000
-  lr_actor: 3e-4
-  lr_critic: 3e-4
-  lr_forecast: 1e-3
-
 eval:
+  block_len: 60
+  n_boot: 1000
+  dm_baselines: [random_walk, ar1, var1]
+  n_eval_episodes: 500
   n_episodes: 100
   output_dir: results/
+
+device: auto
+seed: 42
+iv_factors_path: iv_factors.csv
+checkpoint_dir: checkpoints/
+log_dir: runs/

@@ -102,6 +102,7 @@ class JIVREnv:
         H: int = 5,
         transaction_cost: float = 0.001,
         cvar_alpha: float = 0.95,
+        beta_bar: np.ndarray = np.array([0.20, -0.05, -0.08, 0.03, 0.02]),
         psi_override: dict | None = None,
         seed: int | None = 42,
     ):
@@ -112,6 +113,10 @@ class JIVREnv:
         self.cvar_alpha = float(cvar_alpha)
         self.rng = np.random.default_rng(seed)
         self.params = self._make_params(psi_override)
+        self.beta_bar = np.array(beta_bar, dtype=np.float32).reshape(5)
+        self.A = np.diag(self.params["A_diag"])
+        assert np.all(np.abs(np.linalg.eigvals(np.eye(5) + self.A)) < 1.0), \
+            "JIVR factor dynamics are non-stationary: eigenvalues of (I+A) outside unit circle"
         self._action_space = BoxSpace(
             low=np.array([-2.0], dtype=np.float32),
             high=np.array([2.0], dtype=np.float32),
@@ -231,7 +236,7 @@ class JIVREnv:
             z_s = float(shocks[0])
             eps_beta = shocks[1:]
             r_t = p["mu"] + p["lambda_r"] * h_t + np.sqrt(h_t) * z_s
-            delta_beta = p["A_diag"] * self.beta_path[t - 1] + p["B"] * h_t + eps_beta
+            delta_beta = p["A_diag"] * (self.beta_path[t - 1] - self.beta_bar) + p["B"] * h_t + eps_beta
 
             self.h_path[t] = h_t
             self.return_path[t] = r_t

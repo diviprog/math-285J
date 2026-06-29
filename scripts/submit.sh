@@ -7,10 +7,17 @@
 #$ -pe shared 4
 #$ -l gpu,V100
 
+# --- cuDNN fix (Hoffman2-specific) ---
+CUDNN_PATH=$(find ~/.conda/envs/hedging \
+    -name "libcudnn*.so*" -exec dirname {} \; 2>/dev/null | head -1)
+export LD_LIBRARY_PATH="${CUDNN_PATH}:${LD_LIBRARY_PATH:-}"
+unset LC_ALL
+export LANG=C
+# --- end cuDNN fix ---
+
 set -euo pipefail
 
 mkdir -p ~/285J_PROJECT/logs
-unset LC_ALL
 . /u/local/Modules/default/init/modules.sh
 module load conda/23.11.0
 module load cuda/12.3

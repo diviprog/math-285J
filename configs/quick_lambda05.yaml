@@ -1,0 +1,54 @@
+# Quick diagnostic run: lambda=0.5, H=5, portfolio_env
+seed: 42
+device: auto
+iv_factors_path: iv_factors.csv
+checkpoint_dir: checkpoints/
+log_dir: runs/
+
+env:
+  T: 60
+  dt: 0.003968
+  cvar_alpha: 0.95
+  n_options: 3
+  strikes: [0.9, 1.0, 1.1]
+  expiries: [30, 63]
+  underlying_cost_bps: 1.0
+  option_cost_bps: 5.0
+  book:
+    - moneyness: 0.9
+      dte: 30
+      cp_flag: P
+      quantity: -1.0
+    - moneyness: 1.0
+      dte: 30
+      cp_flag: C
+      quantity: -1.0
+    - moneyness: 1.1
+      dte: 63
+      cp_flag: C
+      quantity: -1.0
+  hedge_option:
+    moneyness: 1.0
+    dte: 45
+    cp_flag: C
+    quantity: 1.0
+
+agent:
+  lambda_forecast: 0.5
+  H: 5
+  hidden_size: 256
+  lstm_layers: 2
+  gamma: 0.99
+  tau: 0.005
+
+training:
+  n_steps: 15000
+  batch_size: 256
+  replay_buffer_size: 100000
+  lr_actor: 3e-4
+  lr_critic: 3e-4
+  lr_forecast: 1e-3
+
+eval:
+  n_episodes: 200
+  output_dir: results/quick_lambda05/

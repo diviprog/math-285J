@@ -1,3 +1,6 @@
+# Change audit:
+# make_env kwargs: no position penalty -> kappa_position from env config, defaulting to 0.0.
+# train logging: device only -> device plus kappa_position value.
 """Multi-task SAC training with shared LSTM hedging and beta forecasting."""
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ from src.envs.portfolio_env import OptionSpec
 LOG_STD_MIN = -20.0
 LOG_STD_MAX = 2.0
 EPS = 0.000001
+DEFAULT_AR1_COEFFS = (0.9467, 0.7506, 0.7481, 0.7791, 0.2424)
+DEFAULT_BETA_STD_WARMUP_STEPS = 10000
 BETA_COLUMN_CANDIDATES = (
     ("beta_level", "beta_term", "beta_skew", "beta_smile", "beta_smirk"),
     ("beta_1", "beta_2", "beta_3", "beta_4", "beta_5"),
@@ -66,6 +71,7 @@ def normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "iv_factors_path": cfg.get("iv_factors_path", "iv_factors.csv"),
         "checkpoint_dir": cfg.get("checkpoint_dir", training.get("checkpoint_dir", "checkpoints/")),
         "log_dir": cfg.get("log_dir", training.get("log_dir", "runs/")),
+        "forecast_loss": dict(cfg.get("forecast_loss", {})),
         "eval": eval_cfg,
     }
     normalized.update(agent)
@@ -96,6 +102,57 @@ def _load_beta_history(path: str | Path) -> np.ndarray:
         if all(col in names for col in columns):
             return np.column_stack([np.asarray(data[col], dtype=np.float64) for col in columns])
     raise ValueError(f"Could not find five beta columns in {factor_path}; saw columns {names}.")
+
+
+def _forecast_loss_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Read forecast-loss settings with proposal defaults."""
+    loss_cfg = dict(cfg.get("forecast_loss", {}))
+    loss_cfg.setdefault("ar1_coeffs", list(DEFAULT_AR1_COEFFS))
+    loss_cfg.setdefault("beta_std_warmup_steps", DEFAULT_BETA_STD_WARMUP_STEPS)
+    loss_cfg.setdefault("beta_std_override", None)
+    return loss_cfg
+
+
+def _factor_weights(ar1_coeffs: Any) -> np.ndarray:
+    """Compute normalized inverse-persistence factor weights."""
+    coeffs = np.asarray(ar1_coeffs, dtype=np.float64)
+    if coeffs.shape != (5,):
+        raise ValueError(f"forecast_loss.ar1_coeffs must have shape (5,), got {coeffs.shape}.")
+    raw_weights = 1.0 - coeffs
+    if np.any(raw_weights < 0.0) or raw_weights.sum() <= 0.0:
+        raise ValueError("forecast_loss.ar1_coeffs must produce positive inverse-persistence weights.")
+    return (raw_weights / raw_weights.sum()).astype(np.float32)
+
+
+def _beta_std_from_override(beta_std_override: Any) -> np.ndarray | None:
+    """Validate an optional fixed beta standard-deviation override."""
+    if beta_std_override is None:
+        return None
+    beta_std = np.asarray(beta_std_override, dtype=np.float64)
+    if beta_std.shape != (5,):
+        raise ValueError(f"forecast_loss.beta_std_override must have shape (5,), got {beta_std.shape}.")
+    return np.clip(beta_std, 1e-6, None).astype(np.float32)
+
+
+def _beta_std_from_history(path: str | Path) -> np.ndarray:
+    """Use the configured IV factor history as a fixed beta-std reference."""
+    beta_history = _load_beta_history(path)
+    return np.clip(np.std(beta_history, axis=0), 1e-6, None).astype(np.float32)
+
+
+def _forecast_loss(
+    beta_hat: torch.Tensor,
+    beta_true: torch.Tensor,
+    beta_std_t: torch.Tensor,
+    factor_weights_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Standardized, per-factor weighted forecast MSE."""
+    std = beta_std_t.unsqueeze(0).unsqueeze(-1)
+    beta_hat_std = beta_hat / std
+    beta_true_std = beta_true / std
+    sq_err = (beta_hat_std - beta_true_std) ** 2
+    per_factor_mse = sq_err.mean(dim=(0, 2))
+    return (factor_weights_t * per_factor_mse).sum(), per_factor_mse
 
 
 def _sample_beta_path(beta_history: np.ndarray, length: int, rng: np.random.Generator) -> np.ndarray:
@@ -174,6 +231,7 @@ def make_env(cfg: dict[str, Any], seed: int | None = None, episode_seed: int | N
         "hedge_option": hedge_option,
         "underlying_cost_bps": float(env_cfg.get("underlying_cost_bps", env_cfg.get("c_S", 0.0001) * 10_000.0)),
         "option_cost_bps": float(env_cfg.get("option_cost_bps", env_cfg.get("c_delta", 0.0005) * 10_000.0)),
+        "kappa_position": float(env_cfg.get("kappa_position", 0.0)),
     }
     if book is not None:
         kwargs["book"] = book
@@ -368,6 +426,20 @@ def train(cfg: dict[str, Any]) -> None:
     else:
         device = torch.device("cpu")
     print(f"Using device: {device}", flush=True)
+    print(f"kappa_position: {float(cfg.get('env', {}).get('kappa_position', 0.0))}", flush=True)
+
+    forecast_loss_cfg = _forecast_loss_config(cfg)
+    factor_weights = _factor_weights(forecast_loss_cfg["ar1_coeffs"])
+    factor_weights_t = torch.tensor(factor_weights, dtype=torch.float32, device=device)
+    beta_std_from_override = forecast_loss_cfg["beta_std_override"] is not None
+    beta_std = _beta_std_from_override(forecast_loss_cfg["beta_std_override"])
+    beta_std_source = "override" if beta_std_from_override else "online (warmup)"
+    if beta_std is None:
+        beta_std = np.ones(5, dtype=np.float32)
+    beta_std_t = torch.tensor(beta_std, dtype=torch.float32, device=device)
+    beta_std_warmup_steps = int(forecast_loss_cfg["beta_std_warmup_steps"])
+    print(f"beta_std source: {beta_std_source}", flush=True)
+    print(f"beta_std values: {beta_std_t.detach().cpu().tolist()}", flush=True)
 
     env = make_env(cfg, seed=seed)
     obs = reset_env(env)
@@ -399,7 +471,8 @@ def train(cfg: dict[str, Any]) -> None:
     log_alpha = torch.zeros(1, device=device, requires_grad=True)
     alpha_optimizer = torch.optim.Adam([log_alpha], lr=float(cfg["lr_actor"]))
     target_entropy = -float(action_dim)
-    writer = SummaryWriter(str(cfg["log_dir"]))
+    smoke_test = bool(cfg.get("smoke_test", False))
+    writer = None if smoke_test else SummaryWriter(str(cfg["log_dir"]))
 
     episode_reward = 0.0
     episode_returns: list[float] = []
@@ -410,6 +483,8 @@ def train(cfg: dict[str, Any]) -> None:
     gamma = float(cfg["gamma"])
     tau = float(cfg["tau"])
     lambda_forecast = float(cfg["lambda_forecast"])
+    latest_logging: dict[str, float] = {}
+    beta_std_samples: list[np.ndarray] | None = None if beta_std_from_override else []
 
     for step in range(1, n_steps + 1):
         if buffer.size < batch_size:
@@ -420,6 +495,12 @@ def train(cfg: dict[str, Any]) -> None:
         next_obs, reward, done, info = step_env(env, action, int(cfg["H"]))
         done = bool(done)
         buffer.add(obs, action, float(reward), next_obs, done, info["future_betas"])
+        if beta_std_samples is not None and step <= beta_std_warmup_steps:
+            beta_std_samples.append(np.asarray(info["future_betas"], dtype=np.float32).T.reshape(-1, 5))
+            warmup_betas = np.concatenate(beta_std_samples, axis=0)
+            beta_std_t = torch.tensor(np.clip(np.std(warmup_betas, axis=0), 1e-6, None), dtype=torch.float32, device=device)
+            if step == beta_std_warmup_steps:
+                beta_std_samples = None
         obs = next_obs
         episode_reward += float(reward)
         current_info = info
@@ -427,9 +508,10 @@ def train(cfg: dict[str, Any]) -> None:
         if done:
             episode_returns.append(episode_reward)
             episode_turnovers.append(float(current_info.get("turnover", 0.0)))
-            writer.add_scalar("episode/reward", episode_reward, step)
-            writer.add_scalar("episode/turnover", float(current_info.get("turnover", 0.0)), step)
-            writer.add_scalar("risk/CVaR_95", cvar(episode_returns[-100:], 0.95), step)
+            if writer is not None:
+                writer.add_scalar("episode/reward", episode_reward, step)
+                writer.add_scalar("episode/turnover", float(current_info.get("turnover", 0.0)), step)
+                writer.add_scalar("risk/CVaR_95", cvar(episode_returns[-100:], 0.95), step)
             env = make_env(cfg, episode_seed=seed + step)
             obs = reset_env(env)
             episode_reward = 0.0
@@ -459,7 +541,7 @@ def train(cfg: dict[str, Any]) -> None:
             actor_loss = (log_alpha.exp().detach() * log_prob - q_pi).mean()
             encoded = model.encoder(obs_b)
             forecast = model.forecast_head(encoded)
-            forecast_loss = F.mse_loss(forecast, future_betas_b.detach())
+            forecast_loss, per_factor_mse_std = _forecast_loss(forecast, future_betas_b.detach(), beta_std_t, factor_weights_t)
             total_actor_loss = actor_loss + lambda_forecast * forecast_loss
 
             actor_optimizer.zero_grad()
@@ -479,25 +561,87 @@ def train(cfg: dict[str, Any]) -> None:
             soft_update(model.critic1, target_critic1, tau)
             soft_update(model.critic2, target_critic2, tau)
 
-            if step % 1000 == 0:
+            latest_logging = {
+                "loss/critic": float(critic_loss.detach().cpu()),
+                "loss/actor": float(actor_loss.detach().cpu()),
+                "loss/hedge": float(actor_loss.detach().cpu()),
+                "loss/forecast_mse": float(forecast_loss.detach().cpu()),
+                "loss/forecast": float(forecast_loss.detach().cpu()),
+                "forecast/weighted_mse": float(forecast_loss.detach().cpu()),
+                "entropy/alpha": float(log_alpha.exp().detach().cpu()),
+            }
+            for i, value in enumerate(per_factor_mse_std.detach().cpu().numpy(), start=1):
+                latest_logging[f"forecast/mse_beta{i}_std"] = float(value)
+
+            log_interval = 100 if smoke_test else 1000
+            if step % log_interval == 0:
                 rmse = torch.sqrt(forecast_loss.detach()).item()
                 per_factor = torch.sqrt(torch.mean((forecast.detach() - future_betas_b) ** 2, dim=(0, 2))).cpu().numpy()
-                writer.add_scalar("loss/critic", float(critic_loss.detach().cpu()), step)
-                writer.add_scalar("loss/actor", float(actor_loss.detach().cpu()), step)
-                writer.add_scalar("loss/forecast_mse", float(forecast_loss.detach().cpu()), step)
-                writer.add_scalar("forecast/rmse_overall", rmse, step)
-                writer.add_scalar("entropy/alpha", float(log_alpha.exp().detach().cpu()), step)
-                for i, value in enumerate(per_factor):
-                    writer.add_scalar(f"forecast/rmse_factor_{i}", float(value), step)
+                if writer is not None:
+                    writer.add_scalar("loss/critic", latest_logging["loss/critic"], step)
+                    writer.add_scalar("loss/actor", latest_logging["loss/actor"], step)
+                    writer.add_scalar("loss/forecast_mse", latest_logging["loss/forecast_mse"], step)
+                    writer.add_scalar("forecast/rmse_overall", rmse, step)
+                    writer.add_scalar("forecast/weighted_mse", latest_logging["forecast/weighted_mse"], step)
+                    writer.add_scalar("entropy/alpha", latest_logging["entropy/alpha"], step)
+                    for i, value in enumerate(per_factor):
+                        writer.add_scalar(f"forecast/rmse_factor_{i}", float(value), step)
+                    for i in range(1, 6):
+                        writer.add_scalar(f"forecast/mse_beta{i}_std", latest_logging[f"forecast/mse_beta{i}_std"], step)
+                if smoke_test:
+                    print(
+                        "step {step} | loss/hedge: {hedge:.6f} | loss/forecast: {forecast_loss:.6f} | "
+                        "forecast/weighted_mse: {weighted:.6f} | forecast/mse_beta1_std: {b1:.6f} | "
+                        "forecast/mse_beta2_std: {b2:.6f} | forecast/mse_beta3_std: {b3:.6f} | "
+                        "forecast/mse_beta4_std: {b4:.6f} | forecast/mse_beta5_std: {b5:.6f}".format(
+                            step=step,
+                            hedge=latest_logging["loss/hedge"],
+                            forecast_loss=latest_logging["loss/forecast"],
+                            weighted=latest_logging["forecast/weighted_mse"],
+                            b1=latest_logging["forecast/mse_beta1_std"],
+                            b2=latest_logging["forecast/mse_beta2_std"],
+                            b3=latest_logging["forecast/mse_beta3_std"],
+                            b4=latest_logging["forecast/mse_beta4_std"],
+                            b5=latest_logging["forecast/mse_beta5_std"],
+                        ),
+                        flush=True,
+                    )
 
-        if step % 100000 == 0:
+        if not smoke_test and step % 100000 == 0:
             lambda_tag = str(lambda_forecast).replace(".", "")
             path = Path(cfg["checkpoint_dir"]) / f"multitask_lambda{lambda_tag}_H{int(cfg['H'])}_step{step}.pt"
             save_checkpoint(path, model, target_critic1, target_critic2, log_alpha, cfg, step)
 
+    if smoke_test and latest_logging:
+        print(
+            "step {step} | loss/hedge: {hedge:.6f} | loss/forecast: {forecast_loss:.6f} | "
+            "forecast/weighted_mse: {weighted:.6f}".format(
+                step=n_steps,
+                hedge=latest_logging["loss/hedge"],
+                forecast_loss=latest_logging["loss/forecast"],
+                weighted=latest_logging["forecast/weighted_mse"],
+            ),
+            flush=True,
+        )
+        print(
+            "forecast/mse_beta1_std: {b1:.6f} | forecast/mse_beta2_std: {b2:.6f} | "
+            "forecast/mse_beta3_std: {b3:.6f} | forecast/mse_beta4_std: {b4:.6f} | "
+            "forecast/mse_beta5_std: {b5:.6f}".format(
+                b1=latest_logging["forecast/mse_beta1_std"],
+                b2=latest_logging["forecast/mse_beta2_std"],
+                b3=latest_logging["forecast/mse_beta3_std"],
+                b4=latest_logging["forecast/mse_beta4_std"],
+                b5=latest_logging["forecast/mse_beta5_std"],
+            ),
+            flush=True,
+        )
+
+        return
+
     final_path = Path(cfg["checkpoint_dir"]) / f"multitask_lambda{str(lambda_forecast).replace('.', '')}_H{int(cfg['H'])}_step{n_steps}.pt"
     save_checkpoint(final_path, model, target_critic1, target_critic2, log_alpha, cfg, n_steps)
-    writer.close()
+    if writer is not None:
+        writer.close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -505,6 +649,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train multi-task SAC with an auxiliary IV-beta forecast head.")
     parser.add_argument("--config", required=True, help="Path to YAML config.")
     parser.add_argument("--steps", type=int, default=None, help="Override n_steps from the config.")
+    parser.add_argument("--smoke-test", action="store_true", help="Print compact training metrics and skip logs/checkpoints.")
     return parser.parse_args()
 
 
@@ -513,4 +658,6 @@ if __name__ == "__main__":
     config = load_config(args.config)
     if args.steps is not None:
         config["n_steps"] = int(args.steps)
+    if args.smoke_test:
+        config["smoke_test"] = True
     train(config)

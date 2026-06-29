@@ -10,10 +10,15 @@ htmlcov/
 
 # Virtual environments and local tooling
 .venv/
+.venv*/
 venv/
 .env
 .env.*
 .mplconfig/
+
+# Local scratch and pulled remote artifacts
+audit_scratch/
+scai_pull/
 
 # Model checkpoints and generated experiment artifacts
 *.pth

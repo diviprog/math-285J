@@ -1,3 +1,6 @@
+# Change audit:
+# __init__: option_cost_bps only -> option_cost_bps plus kappa_position=0.0.
+# step reward: mark-to-market PnL minus cost -> mark-to-market PnL minus cost and position penalty.
 """Portfolio hedging environment driven by simulated IV-surface factors."""
 
 from __future__ import annotations
@@ -62,6 +65,7 @@ class FactorPortfolioHedgingEnv(gym.Env):
         hedge_option: OptionSpec = OptionSpec(1.0, 45, "C", 1.0),
         underlying_cost_bps: float = 1.0,
         option_cost_bps: float = 60.0,
+        kappa_position: float = 0.0,
     ):
         super().__init__()
         if len(spot_path) != len(beta_path):
@@ -77,6 +81,7 @@ class FactorPortfolioHedgingEnv(gym.Env):
         self.hedge_strike = float(self.hedge_option.moneyness * self.spot_path[0])
         self.underlying_cost = underlying_cost_bps / 10_000.0
         self.option_cost = option_cost_bps / 10_000.0
+        self.kappa_position = float(kappa_position)
         self.max_trade = np.array([5.0, 5.0], dtype=np.float32)
         self.action_space = spaces.Box(low=-self.max_trade, high=self.max_trade, dtype=np.float32)
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(15,), dtype=np.float32)
@@ -111,7 +116,8 @@ class FactorPortfolioHedgingEnv(gym.Env):
         hedge_price_next = self._hedge_option_value(self.t)
         hedge_value_next = self.h_option * hedge_price_next
         spot_pnl = self.h_underlying * (float(self.spot_path[self.t]) - s_t)
-        reward = (book_value_next - book_value_t) + (hedge_value_next - hedge_value_t) + spot_pnl - cost
+        pos_penalty = self.kappa_position * (self.h_underlying ** 2 + self.h_option ** 2)
+        reward = (book_value_next - book_value_t) + (hedge_value_next - hedge_value_t) + spot_pnl - cost - pos_penalty
         self.pnl += float(reward)
         terminated = self.t >= len(self.spot_path) - 1
         info = {

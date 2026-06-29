@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,11 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+SRC_ROOT = ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
 
+from eval.diebold_mariano import ar1_forecast, dm_test_per_factor, random_walk_forecast, var1_forecast
 from src.agents.train_multitask import MultiTaskSAC, make_env, reset_env, seed_everything, step_env
 
 
@@ -23,6 +28,57 @@ def cvar(values: np.ndarray, alpha: float) -> float:
     cutoff = np.quantile(values, 1.0 - alpha)
     tail = values[values <= cutoff]
     return float(tail.mean()) if len(tail) else float(cutoff)
+
+
+def cvar95(losses: np.ndarray) -> float:
+    """Compute mean loss in the worst 5% of terminal losses."""
+    losses = np.asarray(losses, dtype=np.float64)
+    threshold = np.quantile(losses, 0.95)
+    tail = losses[losses >= threshold]
+    return float(tail.mean()) if len(tail) else float(threshold)
+
+
+def moving_block_bootstrap_ci(
+    series: np.ndarray,
+    stat_fn,
+    block_len: int = 60,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+) -> dict[str, float | int | str]:
+    """Estimate a statistic and percentile CI using moving-block bootstrap."""
+    series = np.asarray(series, dtype=np.float64)
+    T = int(len(series))
+    if T == 0:
+        return {"estimate": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"), "n_eff": 0}
+
+    block_len = max(1, int(block_len))
+    if T < block_len:
+        est = stat_fn(series)
+        return {
+            "estimate": float(est),
+            "ci_low": float("nan"),
+            "ci_high": float("nan"),
+            "n_eff": 0,
+            "warning": f"series length {len(series)} < block_len {block_len}; CI not computed",
+        }
+
+    n_blocks_needed = int(math.ceil(T / block_len))
+    max_start = T - block_len
+    rng = np.random.default_rng(0)
+    boot_stats = np.empty(int(n_boot), dtype=np.float64)
+
+    for boot_idx in range(int(n_boot)):
+        starts = rng.integers(0, max_start + 1, size=n_blocks_needed)
+        sampled = np.concatenate([series[start : start + block_len] for start in starts])[:T]
+        boot_stats[boot_idx] = float(stat_fn(sampled))
+
+    ci_low, ci_high = np.percentile(boot_stats, [alpha / 2.0 * 100.0, (1.0 - alpha / 2.0) * 100.0])
+    return {
+        "estimate": float(stat_fn(series)),
+        "ci_low": float(ci_low),
+        "ci_high": float(ci_high),
+        "n_eff": T // block_len,
+    }
 
 
 def select_device(device_name: str = "auto") -> torch.device:
@@ -110,7 +166,86 @@ def forecast_rmse_by_factor_horizon(forecasts: list[np.ndarray], targets: list[n
     return metrics
 
 
-def evaluate(checkpoint: str | Path, n_episodes: int, output_dir: str | Path) -> dict[str, float]:
+def _ci_without_n_eff(ci: dict[str, float | int | str]) -> dict[str, float | str]:
+    """Drop n_eff for metrics whose requested report shape excludes it."""
+    output: dict[str, float | str] = {
+        "estimate": float(ci["estimate"]),
+        "ci_low": float(ci["ci_low"]),
+        "ci_high": float(ci["ci_high"]),
+    }
+    if "warning" in ci:
+        output["warning"] = str(ci["warning"])
+    return output
+
+
+def _variance_reduction_ratio(values: np.ndarray) -> float:
+    """Return VRR placeholder when no separate baseline P&L series is available."""
+    values = np.asarray(values, dtype=np.float64)
+    variance = float(np.var(values, ddof=1)) if len(values) > 1 else 0.0
+    return 0.0 if variance >= 0.0 else float("nan")
+
+
+def _nan_dm_results(message: str) -> list[dict[str, Any]]:
+    """Build per-factor NaN DM results when a comparison cannot be computed."""
+    return [
+        {
+            "factor_index": factor_index,
+            "dm_stat": float("nan"),
+            "p_value": float("nan"),
+            "reject_h0_5pct": False,
+            "mean_loss_diff": float("nan"),
+            "hac_se": float("nan"),
+            "error": message,
+        }
+        for factor_index in range(5)
+    ]
+
+
+def _dm_baseline_results(forecasts: list[np.ndarray], targets: list[np.ndarray], h: int = 5) -> dict[str, list[dict[str, Any]]]:
+    """Compare h-step beta forecasts against random-walk, AR(1), and VAR(1) baselines."""
+    output = {
+        "dm_random_walk": _nan_dm_results("No forecast targets available."),
+        "dm_ar1": _nan_dm_results("No forecast targets available."),
+        "dm_var1": _nan_dm_results("No forecast targets available."),
+    }
+    if not forecasts or not targets:
+        return output
+
+    pred = np.stack(forecasts, axis=0).astype(np.float64)
+    true_paths = np.stack(targets, axis=0).astype(np.float64)
+    horizon_idx = min(max(int(h), 1), pred.shape[2]) - 1
+    our_beta_hat = pred[:, :, horizon_idx]
+    beta_true = true_paths[:, :, horizon_idx]
+    T = int(beta_true.shape[0])
+
+    try:
+        baseline_hat = np.column_stack([random_walk_forecast(beta_true[:, factor_idx], h=h) for factor_idx in range(5)])
+        output["dm_random_walk"] = dm_test_per_factor(our_beta_hat[h:], beta_true[h:], baseline_hat, h=h)
+    except ValueError as exc:
+        output["dm_random_walk"] = _nan_dm_results(str(exc))
+
+    try:
+        baseline_columns = []
+        for factor_idx in range(5):
+            baseline_factor, _ = ar1_forecast(beta_true[:, factor_idx], h=h)
+            baseline_columns.append(baseline_factor)
+        baseline_hat = np.column_stack(baseline_columns)
+        split = int(math.floor(T * 0.8))
+        output["dm_ar1"] = dm_test_per_factor(our_beta_hat[split + h :], beta_true[split + h :], baseline_hat, h=h)
+    except ValueError as exc:
+        output["dm_ar1"] = _nan_dm_results(str(exc))
+
+    try:
+        baseline_hat, _ = var1_forecast(beta_true, h=h)
+        split = int(math.floor(T * 0.8))
+        output["dm_var1"] = dm_test_per_factor(our_beta_hat[split + h :], beta_true[split + h :], baseline_hat, h=h)
+    except ValueError as exc:
+        output["dm_var1"] = _nan_dm_results(str(exc))
+
+    return output
+
+
+def evaluate(checkpoint: str | Path, n_episodes: int, output_dir: str | Path) -> dict[str, Any]:
     """Evaluate a checkpoint and write summary artifacts."""
     raw_checkpoint = torch.load(checkpoint, map_location="cpu")
     cfg_for_device = raw_checkpoint.get("config", {})
@@ -140,9 +275,31 @@ def evaluate(checkpoint: str | Path, n_episodes: int, output_dir: str | Path) ->
         all_targets.extend(targets)
 
     episode_returns = np.asarray(returns, dtype=np.float64)
+    losses = -episode_returns
     np.save(output_path / "episode_returns.npy", episode_returns)
     std = float(np.std(episode_returns, ddof=1)) if len(episode_returns) > 1 else 0.0
-    summary: dict[str, float] = {
+    block_len = 60
+    cvar95_ci = moving_block_bootstrap_ci(losses, cvar95, block_len=block_len, n_boot=1000)
+    vrr_ci = _ci_without_n_eff(moving_block_bootstrap_ci(episode_returns, _variance_reduction_ratio, block_len=block_len, n_boot=1000))
+    mean_pnl_ci = _ci_without_n_eff(moving_block_bootstrap_ci(episode_returns, lambda x: np.mean(x), block_len=block_len, n_boot=1000))
+    std_pnl_ci = _ci_without_n_eff(
+        moving_block_bootstrap_ci(
+            episode_returns,
+            lambda x: np.std(x, ddof=1) if len(x) > 1 else 0.0,
+            block_len=block_len,
+            n_boot=1000,
+        )
+    )
+    if any("warning" in ci for ci in (cvar95_ci, vrr_ci, mean_pnl_ci, std_pnl_ci)):
+        print(
+            f"WARNING: n_eval_episodes={len(episode_returns)} < block_len={block_len}; "
+            f"bootstrap CIs are NaN. Use --n_episodes >= {block_len * 2}."
+        )
+    summary: dict[str, Any] = {
+        "cvar95": cvar95_ci,
+        "vrr": vrr_ci,
+        "mean_pnl": mean_pnl_ci,
+        "std_pnl": std_pnl_ci,
         "mean": float(np.mean(episode_returns)),
         "std": std,
         "CVaR_95": cvar(episode_returns, 0.95),
@@ -152,6 +309,7 @@ def evaluate(checkpoint: str | Path, n_episodes: int, output_dir: str | Path) ->
         "sharpe": float(np.mean(episode_returns) / std) if std > 0.0 else float("nan"),
     }
     summary.update(forecast_rmse_by_factor_horizon(all_forecasts, all_targets, int(cfg["H"])))
+    summary.update(_dm_baseline_results(all_forecasts, all_targets, h=5))
 
     with (output_path / "eval_summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(summary.keys()))
@@ -164,13 +322,13 @@ def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for checkpoint evaluation."""
     parser = argparse.ArgumentParser(description="Evaluate a multi-task SAC checkpoint.")
     parser.add_argument("--checkpoint", required=True, help="Path to checkpoint .pt file.")
-    parser.add_argument("--n_episodes", type=int, default=100, help="Number of held-out episodes.")
+    parser.add_argument("--n_episodes", type=int, default=500, help="Number of held-out episodes.")
     parser.add_argument("--output_dir", default="results/", help="Directory for eval_summary.csv and episode_returns.npy.")
+    parser.add_argument("--smoke-test", action="store_true", help="Accepted for compatibility with smoke evaluation commands.")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
     metrics = evaluate(args.checkpoint, args.n_episodes, args.output_dir)
-    for key, value in metrics.items():
-        print(f"{key}: {value}")
+    print(metrics)

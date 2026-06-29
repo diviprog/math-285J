@@ -90,11 +90,15 @@ def fit_iv_surface_factors(surface_df: pd.DataFrame) -> SurfaceFit | None:
     )
 
 
-def reconstruct_iv(moneyness: float | np.ndarray, dte: float | np.ndarray, beta: np.ndarray) -> np.ndarray:
+def reconstruct_iv(moneyness: float | np.ndarray, dte: float | np.ndarray, beta: np.ndarray) -> float | np.ndarray:
     """Reconstruct implied volatility from fitted factors."""
-    x = _surface_design_matrix(np.asarray(moneyness), np.asarray(dte))
+    moneyness_arr = np.asarray(moneyness)
+    dte_arr = np.asarray(dte)
+    scalar_input = moneyness_arr.ndim == 0 and dte_arr.ndim == 0
+    x = _surface_design_matrix(moneyness_arr, dte_arr)
     iv = x @ np.asarray(beta, dtype=np.float64)
-    return np.clip(iv, 1e-4, 5.0)
+    clipped = np.clip(iv, 1e-4, 5.0)
+    return clipped.item() if scalar_input else clipped
 
 
 def build_factor_history(

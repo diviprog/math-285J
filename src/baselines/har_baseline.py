@@ -6,40 +6,196 @@ import argparse
 import json
 import sys
 import types
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
-from scipy.integrate import quad
-from scipy.optimize import brentq
-from scipy.stats import norm, t as student_t
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.data.calibration import calibrate_heston  # noqa: F401
 
-try:
-    from src.envs.heston_env import HestonParams, heston_cf
-except ModuleNotFoundError as exc:
-    if exc.name != "gymnasium":
-        raise
+def _statsmodels_api():
+    """Import statsmodels lazily because it is only needed by legacy helpers."""
+    import statsmodels.api as sm
 
-    gymnasium_stub = types.ModuleType("gymnasium")
+    return sm
 
-    class _Env:
-        pass
 
-    class _Box:
-        def __init__(self, *args, **kwargs):
+def _heston_env_api():
+    """Import Heston pricing utilities, stubbing gymnasium when unavailable."""
+    try:
+        from src.envs.heston_env import HestonParams, heston_cf
+    except ModuleNotFoundError as exc:
+        if exc.name != "gymnasium":
+            raise
+
+        gymnasium_stub = types.ModuleType("gymnasium")
+
+        class _Env:
             pass
 
-    gymnasium_stub.Env = _Env
-    gymnasium_stub.spaces = types.SimpleNamespace(Box=_Box)
-    sys.modules["gymnasium"] = gymnasium_stub
-    from src.envs.heston_env import HestonParams, heston_cf
+        class _Box:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        gymnasium_stub.Env = _Env
+        gymnasium_stub.spaces = types.SimpleNamespace(Box=_Box)
+        sys.modules["gymnasium"] = gymnasium_stub
+        from src.envs.heston_env import HestonParams, heston_cf
+
+    return HestonParams, heston_cf
+
+
+def calibrate_heston(*args, **kwargs):
+    """Lazy compatibility wrapper for calibration imports."""
+    from src.data.calibration import calibrate_heston as _calibrate_heston
+
+    return _calibrate_heston(*args, **kwargs)
+
+
+class _NumpyOLSResult:
+    """Minimal OLS result with a statsmodels-like predict method."""
+
+    def __init__(self, params: np.ndarray, columns: list[str]):
+        self.params = params
+        self.columns = columns
+
+    def predict(self, x) -> np.ndarray:
+        if isinstance(x, pd.DataFrame):
+            matrix = x[self.columns].to_numpy(dtype=float)
+        else:
+            matrix = np.asarray(x, dtype=float)
+        return matrix @ self.params
+
+
+def _fit_numpy_ols(y, x: pd.DataFrame) -> _NumpyOLSResult:
+    """Fit OLS with NumPy for lightweight baseline class usage."""
+    design = x.to_numpy(dtype=float)
+    target = np.asarray(y, dtype=float)
+    params = np.linalg.lstsq(design, target, rcond=None)[0]
+    return _NumpyOLSResult(params=params, columns=list(x.columns))
+
+
+def _add_constant(features: pd.DataFrame) -> pd.DataFrame:
+    """Add an intercept column to a feature matrix."""
+    return pd.concat([pd.Series(1.0, index=features.index, name="const"), features], axis=1)
+
+
+def compute_sigma_heston_from_jivr_params(jivr_params: dict) -> float:
+    """Compute Heston-implied ATM volatility from calibrated JIVR parameters."""
+    omega = float(jivr_params["omega"])
+    alpha = float(jivr_params["alpha"])
+    gamma = float(jivr_params["gamma"])
+    b_garch = float(jivr_params["b_garch"])
+    denominator = 1.0 - alpha - gamma / 2.0 - b_garch
+    if denominator <= 0:
+        warnings.warn(
+            "Invalid JIVR long-run variance denominator; returning np.nan.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return float(np.nan)
+    return float(np.sqrt(omega / denominator))
+
+
+class HARRVModel:
+    """Plain HAR-RV model for h-step-ahead realized-volatility forecasts."""
+
+    def __init__(self, h: int = 5, weekly_window: int = 5, monthly_window: int = 22):
+        self.h = int(h)
+        self.weekly_window = int(weekly_window)
+        self.monthly_window = int(monthly_window)
+        self.model = None
+
+    def _features(self, rv_series) -> pd.DataFrame:
+        rv = pd.Series(rv_series, dtype=float)
+        return pd.DataFrame(
+            {
+                "RV_d": rv,
+                "RV_w": rv.rolling(self.weekly_window, min_periods=1).mean(),
+                "RV_m": rv.rolling(self.monthly_window, min_periods=1).mean(),
+            },
+            index=rv.index,
+        )
+
+    def fit(self, rv_series):
+        """Fit OLS: RV_{t+h} on daily, weekly, and monthly HAR features."""
+        features = self._features(rv_series)
+        data = features.assign(target=pd.Series(rv_series, dtype=float).shift(-self.h))
+        data = data.dropna(subset=["RV_d", "RV_w", "RV_m", "target"])
+        if data.empty:
+            raise ValueError("Need more observations than the forecast horizon to fit HARRVModel.")
+        x = _add_constant(data[["RV_d", "RV_w", "RV_m"]])
+        self.model = _fit_numpy_ols(data["target"], x)
+        return self
+
+    def predict(self, rv_series) -> np.ndarray:
+        """Predict h-step-ahead realized volatility from current RV features."""
+        if self.model is None:
+            raise RuntimeError("HARRVModel must be fit before predict.")
+        features = self._features(rv_series)
+        x = _add_constant(features[["RV_d", "RV_w", "RV_m"]])
+        return np.asarray(self.model.predict(x), dtype=float)
+
+
+class HARRVHestonModel(HARRVModel):
+    """HAR-RV-Heston model with Heston-implied volatility as an extra predictor."""
+
+    def fit(self, rv_series, sigma_heston_series):
+        """Fit OLS: RV_{t+h} on HAR features plus sigma_heston_t."""
+        rv = pd.Series(rv_series, dtype=float)
+        sigma_heston = pd.Series(sigma_heston_series, dtype=float, index=rv.index)
+        features = self._features(rv)
+        data = features.assign(sigma_heston=sigma_heston, target=rv.shift(-self.h))
+        data = data.dropna(subset=["RV_d", "RV_w", "RV_m", "sigma_heston", "target"])
+        if data.empty:
+            raise ValueError("Need more observations than the forecast horizon to fit HARRVHestonModel.")
+        x = _add_constant(data[["RV_d", "RV_w", "RV_m", "sigma_heston"]])
+        self.model = _fit_numpy_ols(data["target"], x)
+        return self
+
+    def predict(self, rv_series, sigma_heston_series) -> np.ndarray:
+        """Predict h-step-ahead realized volatility using HAR and Heston features."""
+        if self.model is None:
+            raise RuntimeError("HARRVHestonModel must be fit before predict.")
+        rv = pd.Series(rv_series, dtype=float)
+        sigma_heston = pd.Series(sigma_heston_series, dtype=float, index=rv.index)
+        features = self._features(rv).assign(sigma_heston=sigma_heston)
+        x = _add_constant(features[["RV_d", "RV_w", "RV_m", "sigma_heston"]])
+        return np.asarray(self.model.predict(x), dtype=float)
+
+
+def compare_har_models(rv_series, sigma_heston_series, h: int = 5) -> dict:
+    """Fit plain HAR and HAR-Heston models on 80% of data and compare test MSE."""
+    rv = np.asarray(rv_series, dtype=float)
+    sigma_heston = np.asarray(sigma_heston_series, dtype=float)
+    if len(rv) != len(sigma_heston):
+        raise ValueError("rv_series and sigma_heston_series must have the same length.")
+    if len(rv) <= h + 1:
+        raise ValueError("Need more observations than the forecast horizon to compare models.")
+
+    split = int(0.8 * len(rv))
+    har = HARRVModel(h=h).fit(rv[:split])
+    har_heston = HARRVHestonModel(h=h).fit(rv[:split], sigma_heston[:split])
+
+    test_rv = rv[split:]
+    test_sigma = sigma_heston[split:]
+    if len(test_rv) <= h:
+        raise ValueError("Test split must contain more observations than the forecast horizon.")
+
+    realized = test_rv[h:]
+    har_pred = har.predict(test_rv[:-h])
+    har_heston_pred = har_heston.predict(test_rv[:-h], test_sigma[:-h])
+    har_mse = float(np.mean((realized - har_pred) ** 2))
+    har_heston_mse = float(np.mean((realized - har_heston_pred) ** 2))
+    return {
+        "har_mse": har_mse,
+        "har_heston_mse": har_heston_mse,
+        "har_mse_improvement": float((har_mse - har_heston_mse) / har_mse) if har_mse > 0 else float(np.nan),
+    }
 
 
 def compute_realized_vol(
@@ -63,6 +219,8 @@ def compute_realized_vol(
 
 def _bs_call_price(s: float, k: float, tau: float, vol: float, r: float = 0.0) -> float:
     """Price a Black-Scholes call option."""
+    from scipy.stats import norm
+
     if tau <= 0:
         return max(s - k, 0.0)
     vol = max(float(vol), 1e-8)
@@ -72,8 +230,11 @@ def _bs_call_price(s: float, k: float, tau: float, vol: float, r: float = 0.0) -
     return float(s * norm.cdf(d1) - k * np.exp(-r * tau) * norm.cdf(d2))
 
 
-def _heston_atm_call_price(params: HestonParams, tau: float) -> float:
+def _heston_atm_call_price(params, tau: float) -> float:
     """Price a normalized ATM Heston call."""
+    from scipy.integrate import quad
+
+    _, heston_cf = _heston_env_api()
     s = 1.0
     k = 1.0
     if tau <= 0:
@@ -97,6 +258,9 @@ def _heston_atm_call_price(params: HestonParams, tau: float) -> float:
 
 def extract_heston_implied_vol(psi: dict, tau: float = 0.0833) -> float:
     """Convert calibrated Heston parameters into an ATM implied volatility."""
+    from scipy.optimize import brentq
+
+    HestonParams, _ = _heston_env_api()
     params = HestonParams(
         kappa=float(psi["kappa"]),
         theta=float(psi["theta"]),
@@ -113,6 +277,7 @@ def extract_heston_implied_vol(psi: dict, tau: float = 0.0833) -> float:
 
 def fit_har_heston(rv_df: pd.DataFrame, heston_vols: pd.Series) -> dict:
     """Fit the HAR model augmented with Heston-implied volatility."""
+    sm = _statsmodels_api()
     target = rv_df["RV_d"].shift(-1).rename("target")
     aligned = rv_df.join([heston_vols.rename("sigma_heston"), target], how="inner").sort_index()
     data = aligned.dropna(subset=["RV_d", "RV_w", "RV_m", "sigma_heston", "target"])
@@ -142,6 +307,8 @@ def har_heston_forecast(model_dict: dict, rv_row: pd.Series, sigma_heston: float
 
 def diebold_mariano_test(e1: np.ndarray, e2: np.ndarray, h: int = 1) -> dict:
     """Compare two paired forecast-error series with the Diebold-Mariano test."""
+    from scipy.stats import t as student_t
+
     errors = pd.DataFrame({"e1": np.asarray(e1, dtype=float), "e2": np.asarray(e2, dtype=float)}).dropna()
     if len(errors) < 2:
         raise ValueError("Need at least two paired forecast errors for the Diebold-Mariano test.")
@@ -190,6 +357,7 @@ def _load_heston_vols(psi_dir: str) -> pd.Series:
 
 def _fit_plain_har(train: pd.DataFrame):
     """Fit a plain HAR model without the Heston feature."""
+    sm = _statsmodels_api()
     data = train.copy()
     if "realized_next" in data:
         data["target"] = data["realized_next"]
